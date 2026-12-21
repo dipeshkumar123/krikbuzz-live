@@ -28,6 +28,7 @@ import type {
   MatchInfo,
   PredictionBucket,
   PredictionItem,
+  RealLiveMatch,
   User,
 } from './types.ts';
 
@@ -106,6 +107,10 @@ export default function App() {
   // Notifications (Bonus: Wicket alerts)
   const [wicketAlerts, setWicketAlerts] = useState(false);
 
+  // Real-time external live scores (ESPNcricinfo RSS)
+  const [realLiveMatches, setRealLiveMatches] = useState<RealLiveMatch[]>([]);
+  const [realLiveSource, setRealLiveSource] = useState<string>('');
+
   const lastSeqRef = useRef<number>(balls.length > 0 ? balls[balls.length - 1].seq : 0);
   const wicketAlertsRef = useRef(wicketAlerts);
   wicketAlertsRef.current = wicketAlerts;
@@ -167,11 +172,26 @@ export default function App() {
     }
   }, []);
 
+  const refreshRealLive = useCallback(async () => {
+    try {
+      const data = await apiFetch<{ matches: RealLiveMatch[]; source: string }>(
+        '/api/live-scores'
+      );
+      setRealLiveMatches(data.matches || []);
+      setRealLiveSource(data.source || '');
+    } catch {
+      // ignore offline
+    }
+  }, []);
+
   useEffect(() => {
     void refreshMatch();
     void refreshLeaderboard();
     void refreshChat();
-  }, [refreshMatch, refreshLeaderboard, refreshChat]);
+    void refreshRealLive();
+    const liveTimer = window.setInterval(() => void refreshRealLive(), 15_000);
+    return () => window.clearInterval(liveTimer);
+  }, [refreshMatch, refreshLeaderboard, refreshChat, refreshRealLive]);
 
   useEffect(() => {
     void refreshPredictions();
@@ -626,6 +646,29 @@ export default function App() {
 
       {/* Main Content */}
       <main className="mx-auto max-w-3xl px-4 py-4 pb-12">
+        {realLiveMatches.length > 0 && (
+          <section aria-label="Real-time live cricket scores" className="mb-4">
+            <div className="mb-1.5 flex items-center justify-between text-[11px]">
+              <span className="font-semibold uppercase tracking-wider text-emerald-400">
+                Real-Time Matches · {realLiveSource || 'Live Feed'}
+              </span>
+              <span className="text-slate-500">Auto-updates every 15s</span>
+            </div>
+            <div className="flex gap-2 overflow-x-auto pb-1">
+              {realLiveMatches.slice(0, 8).map((rm) => (
+                <a
+                  key={rm.id}
+                  href={rm.link}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="min-w-[210px] shrink-0 rounded-xl border border-slate-800 bg-slate-900/80 px-3 py-2 text-xs text-slate-200 transition hover:border-emerald-500/60 hover:bg-slate-900"
+                >
+                  <div className="line-clamp-2 font-medium leading-snug">{rm.title}</div>
+                </a>
+              ))}
+            </div>
+          </section>
+        )}
         {wsStatus === 'offline' && (
           <div className="mb-4 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
             You are offline. Showing cached scorecard &amp; commentary. Missed balls will sync automatically when reconnected.

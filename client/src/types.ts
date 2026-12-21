@@ -124,3 +124,10 @@ export interface InningsSummary {
   overs: string;
   highlights: string[];
 }
+
+export interface RealLiveMatch {
+  id: string;
+  title: string;
+  link: string;
+  updatedAt: string;
+}

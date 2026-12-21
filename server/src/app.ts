@@ -13,6 +13,7 @@ import {
 } from './auth.js';
 import { getBallsSince, getMatchInfo } from './matchEngine.js';
 import { answerMatchQuestion, moderateChatText } from './aiService.js';
+import { fetchRealLiveMatches } from './liveFeed.js';
 import { config } from './config.js';
 import type { WsHub } from './wsHub.js';
 import type { MatchSimulator } from './simulator.js';
@@ -31,6 +32,13 @@ export function createApp(db: DatabaseSync, hub?: WsHub, simulator?: MatchSimula
   // Health
   app.get('/api/health', (_req, res) => {
     res.json({ status: 'ok' });
+  });
+
+  // Real-time live cricket scores (fetched from ESPNcricinfo live RSS, not stored in DB)
+  app.get('/api/live-scores', async (req, res) => {
+    const force = req.query.refresh === '1';
+    const data = await fetchRealLiveMatches(force);
+    res.json(data);
   });
 
   // Auth
