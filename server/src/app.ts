@@ -327,7 +327,10 @@ export function createApp(db: DatabaseSync, hub?: WsHub, simulator?: MatchSimula
       return;
     }
     const question = String(req.body?.question || '').trim();
-    const answer = await answerMatchQuestion(db, matchId, question);
+    const selectedMatchTitle = req.body?.selectedMatchTitle
+      ? String(req.body.selectedMatchTitle)
+      : undefined;
+    const answer = await answerMatchQuestion(db, matchId, question, selectedMatchTitle);
     res.json({ answer });
   });
 

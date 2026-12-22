@@ -46,7 +46,10 @@ async function callLlm(systemPrompt: string, userPrompt: string, timeoutMs = 400
           generationConfig: { temperature: 0.2, maxOutputTokens: 200 },
         }),
       });
-      if (!res.ok) return null;
+      if (!res.ok) {
+        console.warn(`LLM request failed (${res.status})`);
+        return null;
+      }
       const data = (await res.json()) as {
         candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
       };
@@ -58,7 +61,19 @@ async function callLlm(systemPrompt: string, userPrompt: string, timeoutMs = 400
       const endpoint = config.groqApiKey
         ? 'https://api.groq.com/openai/v1/chat/completions'
         : 'https://openrouter.ai/api/v1/chat/completions';
-      const model = config.groqApiKey ? 'llama-3.1-8b-instant' : 'google/gemini-2.0-flash-001';
+      const model = config.groqApiKey ? 'openai/gpt-oss-20b' : 'google/gemini-2.0-flash-001';
+      const bodyPayload: Record<string, unknown> = {
+        model,
+        temperature: 0.2,
+        max_tokens: 450,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt },
+        ],
+      };
+      if (config.groqApiKey) {
+        bodyPayload.reasoning_effort = 'low';
+      }
       const res = await fetch(endpoint, {
         method: 'POST',
         headers: {
@@ -66,17 +81,12 @@ async function callLlm(systemPrompt: string, userPrompt: string, timeoutMs = 400
           Authorization: `Bearer ${openAiKey}`,
         },
         signal: controller.signal,
-        body: JSON.stringify({
-          model,
-          temperature: 0.2,
-          max_tokens: 200,
-          messages: [
-            { role: 'system', content: systemPrompt },
-            { role: 'user', content: userPrompt },
-          ],
-        }),
+        body: JSON.stringify(bodyPayload),
       });
-      if (!res.ok) return null;
+      if (!res.ok) {
+        console.warn(`LLM request failed (${res.status})`);
+        return null;
+      }
       const data = (await res.json()) as {
         choices?: Array<{ message?: { content?: string } }>;
       };
@@ -232,7 +242,8 @@ const UNANSWERABLE_PATTERNS = [
 export async function answerMatchQuestion(
   db: DatabaseSync,
   matchId: string,
-  question: string
+  question: string,
+  selectedMatchTitle?: string
 ): Promise<string> {
   const q = (question || '').trim();
   if (!q) {
@@ -293,17 +304,17 @@ export async function answerMatchQuestion(
     topWicketTaker: topWicketTaker || null,
   };
 
-  // Try LLM first if configured, with strict grounding instruction
   const liveFeed = await fetchRealLiveMatches().catch(() => ({ matches: [] }));
   const factsWithLive = {
     ...facts,
-    realLiveMatches: liveFeed.matches.slice(0, 8).map((m) => m.title),
+    currentlySelectedLiveMatch: selectedMatchTitle || null,
+    realLiveMatches: liveFeed.matches.slice(0, 12).map((m) => m.title),
   };
 
   const llmAnswer = await callLlm(
-    'You are Krikbuzz AI. Answer the user question using ONLY the exact numbers, names, and facts in the provided JSON. Never invent, extrapolate, or guess any number. If the JSON does not contain enough information to answer the question, reply: "I cannot answer that from the stored match data."',
+    'You are Krikbuzz AI. Answer the user question using ONLY the exact numbers, names, and facts in the provided JSON (which includes the live demo scorecard and realLiveMatches from ESPNcricinfo). Never invent, extrapolate, or predict future winners/schedules. If the JSON does not contain enough information to answer, reply clearly what data is missing.',
     `Match Data:\n${JSON.stringify(factsWithLive)}\n\nQuestion: ${q}`,
-    5000
+    6000
   );
   if (llmAnswer) {
     return llmAnswer;
@@ -311,12 +322,32 @@ export async function answerMatchQuestion(
 
   // Deterministic grounded fallback (zero hallucination)
   const lower = q.toLowerCase();
-  if (lower.includes('live match') || lower.includes('other match') || lower.includes('real match')) {
+
+  // Check if question asks about a specific real live match/team from ESPNcricinfo feed
+  const matchedLive = liveFeed.matches.find((m) => {
+    const words = m.title
+      .toLowerCase()
+      .split(/[^a-z]+/)
+      .filter((w) => w.length >= 4 && w !== 'women' && w !== 'strikers');
+    return words.some((w) => lower.includes(w));
+  });
+  if (matchedLive) {
+    const asteriskSide = matchedLive.title
+      .split(/\s+v\s+/i)
+      .find((s) => s.includes('*'))
+      ?.replace('*', '')
+      .trim();
+    return asteriskSide
+      ? `Live score: ${matchedLive.title} (${asteriskSide} is currently batting).`
+      : `Live match status: ${matchedLive.title}.`;
+  }
+
+  if (lower.includes('live match') || lower.includes('other match') || lower.includes('real match') || lower.includes('all match')) {
     if (liveFeed.matches.length === 0) {
       return `Currently tracking ${match.title} (${match.status}: ${match.scorecard.battingTeam} ${match.scorecard.runs}/${match.scorecard.wickets} in ${match.scorecard.overs} ov).`;
     }
     const list = liveFeed.matches
-      .slice(0, 5)
+      .slice(0, 6)
       .map((m) => m.title)
       .join(' | ');
     return `Live matches right now: ${list}`;

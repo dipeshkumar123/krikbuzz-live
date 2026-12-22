@@ -399,7 +399,10 @@ export default function App() {
     try {
       const res = await apiFetch<{ answer: string }>('/api/matches/demo/ask', {
         method: 'POST',
-        body: JSON.stringify({ question: q }),
+        body: JSON.stringify({
+          question: q,
+          selectedMatchTitle: selectedRealMatch?.title,
+        }),
       });
       setAskHistory((prev) => [{ q, a: res.answer }, ...prev]);
       setAskInput('');

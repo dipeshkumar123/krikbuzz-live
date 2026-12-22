@@ -210,10 +210,34 @@ describe('Krikbuzz Live Contract & Realtime Suite', () => {
     assert.equal(typeof ans.body.answer, 'string');
     assert.ok(ans.body.answer.length > 5);
 
-    const refuse = await request(baseUrl)
+    const rr = await request(baseUrl)
+      .post('/api/matches/demo/ask')
+      .send({ question: 'What is the current run rate?' });
+    assert.equal(rr.status, 200);
+    assert.ok(rr.body.answer.toLowerCase().includes('run rate'));
+
+    const liveStatus = await request(baseUrl)
+      .post('/api/matches/demo/ask')
+      .send({ question: 'is the match live' });
+    assert.equal(liveStatus.status, 200);
+    assert.ok(liveStatus.body.answer.toLowerCase().includes('live'));
+
+    const liveMatches = await request(baseUrl)
+      .post('/api/matches/demo/ask')
+      .send({ question: 'tell me current live matches' });
+    assert.equal(liveMatches.status, 200);
+    assert.ok(!liveMatches.body.answer.toLowerCase().includes('run rate'));
+
+    const refuseWeather = await request(baseUrl)
       .post('/api/matches/demo/ask')
       .send({ question: 'What is the weather at the stadium?' });
-    assert.equal(refuse.status, 200);
-    assert.ok(refuse.body.answer.toLowerCase().includes('stored'));
+    assert.equal(refuseWeather.status, 200);
+    assert.ok(refuseWeather.body.answer.toLowerCase().includes('stored'));
+
+    const refuseWinner = await request(baseUrl)
+      .post('/api/matches/demo/ask')
+      .send({ question: 'which team will win this match?' });
+    assert.equal(refuseWinner.status, 200);
+    assert.ok(refuseWinner.body.answer.toLowerCase().includes('stored'));
   });
 });
