@@ -110,6 +110,9 @@ export default function App() {
   // Real-time external live scores (ESPNcricinfo RSS)
   const [realLiveMatches, setRealLiveMatches] = useState<RealLiveMatch[]>([]);
   const [realLiveSource, setRealLiveSource] = useState<string>('');
+  const [realLiveUpdatedAt, setRealLiveUpdatedAt] = useState<string>('');
+  const [loadingRealLive, setLoadingRealLive] = useState<boolean>(true);
+  const [selectedRealMatch, setSelectedRealMatch] = useState<RealLiveMatch | null>(null);
 
   const lastSeqRef = useRef<number>(balls.length > 0 ? balls[balls.length - 1].seq : 0);
   const wicketAlertsRef = useRef(wicketAlerts);
@@ -172,15 +175,21 @@ export default function App() {
     }
   }, []);
 
-  const refreshRealLive = useCallback(async () => {
+  const refreshRealLive = useCallback(async (force = false) => {
     try {
-      const data = await apiFetch<{ matches: RealLiveMatch[]; source: string }>(
-        '/api/live-scores'
+      const data = await apiFetch<{ matches: RealLiveMatch[]; source: string; fetchedAt?: string }>(
+        `/api/live-scores${force ? '?refresh=1' : ''}`
       );
       setRealLiveMatches(data.matches || []);
       setRealLiveSource(data.source || '');
+      setRealLiveUpdatedAt(data.fetchedAt || new Date().toISOString());
+      setSelectedRealMatch((prev) =>
+        prev ? (data.matches || []).find((m) => m.id === prev.id) || prev : null
+      );
     } catch {
       // ignore offline
+    } finally {
+      setLoadingRealLive(false);
     }
   }, []);
 
@@ -481,8 +490,11 @@ export default function App() {
                 <h1 className="text-sm font-bold tracking-tight text-white sm:text-base">
                   Krikbuzz Live
                 </h1>
-                <p className="text-[11px] text-slate-400">
-                  {match ? match.title : 'Loading match...'}
+                <p className="flex items-center gap-1.5 text-[11px] text-slate-400">
+                  <span>{match ? match.title : 'Loading match...'}</span>
+                  <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide text-amber-300">
+                    Demo Sim
+                  </span>
                 </p>
               </div>
             </div>
@@ -646,29 +658,102 @@ export default function App() {
 
       {/* Main Content */}
       <main className="mx-auto max-w-3xl px-4 py-4 pb-12">
-        {realLiveMatches.length > 0 && (
-          <section aria-label="Real-time live cricket scores" className="mb-4">
-            <div className="mb-1.5 flex items-center justify-between text-[11px]">
-              <span className="font-semibold uppercase tracking-wider text-emerald-400">
-                Real-Time Matches · {realLiveSource || 'Live Feed'}
+        {/* Prominent Real-Time Matches Section (ESPNcricinfo Live RSS) */}
+        <section
+          aria-label="Real-time live cricket scores"
+          className="mb-4 rounded-2xl border border-emerald-500/30 bg-gradient-to-br from-emerald-950/40 via-slate-900/90 to-slate-900 p-3.5 shadow-lg"
+        >
+          <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="relative flex h-2.5 w-2.5">
+                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
+                <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-emerald-500" />
               </span>
-              <span className="text-slate-500">Auto-updates every 15s</span>
+              <span className="text-xs font-bold uppercase tracking-wider text-emerald-300">
+                Real Live Matches
+              </span>
+              <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
+                {realLiveSource ? 'ESPNcricinfo Live' : 'Live Feed'}
+              </span>
             </div>
-            <div className="flex gap-2 overflow-x-auto pb-1">
-              {realLiveMatches.slice(0, 8).map((rm) => (
-                <a
-                  key={rm.id}
-                  href={rm.link}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="min-w-[210px] shrink-0 rounded-xl border border-slate-800 bg-slate-900/80 px-3 py-2 text-xs text-slate-200 transition hover:border-emerald-500/60 hover:bg-slate-900"
-                >
-                  <div className="line-clamp-2 font-medium leading-snug">{rm.title}</div>
-                </a>
-              ))}
+            <div className="flex items-center gap-2 text-[11px] text-slate-400">
+              {realLiveUpdatedAt && (
+                <span>
+                  Updated {new Date(realLiveUpdatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={() => void refreshRealLive(true)}
+                className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-semibold text-emerald-300 transition hover:bg-emerald-500/20"
+              >
+                Refresh
+              </button>
             </div>
-          </section>
-        )}
+          </div>
+
+          {loadingRealLive && realLiveMatches.length === 0 ? (
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <div className="h-14 animate-pulse rounded-xl bg-slate-800/60" />
+              <div className="h-14 animate-pulse rounded-xl bg-slate-800/60" />
+            </div>
+          ) : realLiveMatches.length === 0 ? (
+            <p className="text-xs text-slate-400">
+              No live matches returned right now. Tap Refresh to check again.
+            </p>
+          ) : (
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              {realLiveMatches.slice(0, 8).map((rm) => {
+                const isSelected = selectedRealMatch?.id === rm.id;
+                const parts = rm.title.split(/\s+v\s+/i);
+                return (
+                  <button
+                    key={rm.id}
+                    type="button"
+                    onClick={() => setSelectedRealMatch(isSelected ? null : rm)}
+                    className={`rounded-xl border p-2.5 text-left transition ${
+                      isSelected
+                        ? 'border-emerald-400 bg-emerald-500/15'
+                        : 'border-slate-700/80 bg-slate-950/70 hover:border-emerald-500/60 hover:bg-slate-900'
+                    }`}
+                  >
+                    {parts.length === 2 ? (
+                      <div className="space-y-1 text-xs">
+                        <div className="font-semibold text-white">{parts[0].trim()}</div>
+                        <div className="text-slate-300">{parts[1].trim()}</div>
+                      </div>
+                    ) : (
+                      <div className="text-xs font-semibold text-white">{rm.title}</div>
+                    )}
+                    <div className="mt-1.5 flex items-center justify-between text-[10px] text-emerald-400">
+                      <span>Real-time score</span>
+                      <span>{isSelected ? 'Selected' : 'Details →'}</span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {selectedRealMatch && (
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/40 bg-slate-950/90 px-3 py-2.5 text-xs">
+              <div className="min-w-0">
+                <div className="font-bold text-white">{selectedRealMatch.title}</div>
+                <div className="mt-0.5 text-[11px] text-slate-400">
+                  Live data fetched directly from ESPNcricinfo RSS (not stored in mock DB).
+                </div>
+              </div>
+              <a
+                href={selectedRealMatch.link}
+                target="_blank"
+                rel="noreferrer"
+                className="shrink-0 rounded-lg bg-emerald-500 px-3 py-1.5 text-[11px] font-bold text-slate-950 transition hover:bg-emerald-400"
+              >
+                Full Scorecard ↗
+              </a>
+            </div>
+          )}
+        </section>
         {wsStatus === 'offline' && (
           <div className="mb-4 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
             You are offline. Showing cached scorecard &amp; commentary. Missed balls will sync automatically when reconnected.
