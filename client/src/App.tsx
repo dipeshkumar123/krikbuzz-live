@@ -491,10 +491,22 @@ export default function App() {
                   Krikbuzz Live
                 </h1>
                 <p className="flex items-center gap-1.5 text-[11px] text-slate-400">
-                  <span>{match ? match.title : 'Loading match...'}</span>
-                  <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide text-amber-300">
-                    Demo Sim
+                  <span className="max-w-[180px] truncate sm:max-w-xs">
+                    {selectedRealMatch
+                      ? selectedRealMatch.title
+                      : match
+                      ? match.title
+                      : 'Loading match...'}
                   </span>
+                  {selectedRealMatch ? (
+                    <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide text-emerald-300">
+                      Real Live
+                    </span>
+                  ) : (
+                    <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide text-amber-300">
+                      Demo Sim
+                    </span>
+                  )}
                 </p>
               </div>
             </div>
@@ -570,64 +582,114 @@ export default function App() {
             </div>
           </div>
 
-          {/* Score Strip */}
-          {sc && (
-            <div className="mt-3 rounded-2xl border border-slate-800 bg-slate-900/90 p-3">
-              <div className="flex flex-wrap items-baseline justify-between gap-2">
-                <div className="flex items-baseline gap-2.5">
-                  <span className="rounded-md bg-emerald-500/15 px-2 py-0.5 text-xs font-bold text-emerald-400">
-                    {sc.battingTeam}
-                  </span>
-                  <span className="text-2xl font-extrabold tracking-tight text-white">
-                    {sc.runs}/{sc.wickets}
-                  </span>
-                  <span className="text-sm font-medium text-slate-400">({sc.overs} ov)</span>
-                </div>
-
-                <div className="flex items-center gap-3 text-xs text-slate-300">
-                  <span>
-                    RR <strong className="text-white">{sc.runRate}</strong>
-                  </span>
-                  {match?.targetRuns && (
-                    <span className="rounded-md bg-amber-500/15 px-2 py-0.5 font-semibold text-amber-300">
-                      Target {match.targetRuns}
-                    </span>
-                  )}
-                </div>
-              </div>
-
-              <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
-                <div className="truncate">
-                  {sc.striker && (
-                    <span>
-                      <strong className="text-slate-200">{sc.striker}*</strong> &amp;{' '}
-                      {sc.nonStriker}
-                    </span>
-                  )}
-                  {sc.currentBowler && (
-                    <span className="ml-2 text-slate-500">· Bowler: {sc.currentBowler}</span>
-                  )}
-                </div>
-                <div className="flex items-center gap-1">
-                  {sc.currentOverBalls.map((b, i) => (
-                    <span
+          {/* Score Strip: shows selected Real Live match OR Demo Simulator */}
+          {selectedRealMatch ? (
+            <div className="mt-3 rounded-2xl border border-emerald-500/40 bg-slate-900/90 p-3">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="space-y-1">
+                  {selectedRealMatch.title.split(/\s+v\s+/i).map((side, i) => (
+                    <div
                       key={i}
-                      className={`inline-flex h-5 min-w-[20px] items-center justify-center rounded-full px-1 text-[10px] font-bold ${
-                        b === 'W'
-                          ? 'bg-rose-500 text-white'
-                          : b === '6'
-                          ? 'bg-emerald-500 text-slate-950'
-                          : b === '4'
-                          ? 'bg-sky-500 text-slate-950'
-                          : 'bg-slate-800 text-slate-300'
-                      }`}
+                      className={
+                        i === 0
+                          ? 'text-base font-extrabold tracking-tight text-white sm:text-lg'
+                          : 'text-sm font-semibold text-emerald-300'
+                      }
                     >
-                      {b === '0' ? '•' : b}
-                    </span>
+                      {side.trim()}
+                    </div>
                   ))}
                 </div>
+                <div className="flex items-center gap-2">
+                  <a
+                    href={selectedRealMatch.link}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="rounded-lg bg-emerald-500 px-2.5 py-1 text-[11px] font-bold text-slate-950 transition hover:bg-emerald-400"
+                  >
+                    Full Scorecard ↗
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedRealMatch(null)}
+                    className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-[11px] font-semibold text-slate-300 transition hover:border-amber-400 hover:text-amber-300"
+                  >
+                    Demo Sim
+                  </button>
+                </div>
+              </div>
+              <div className="mt-2 flex items-center justify-between text-[11px] text-slate-400">
+                <span>Live from ESPNcricinfo RSS · Auto-updates every 15s</span>
+                {realLiveUpdatedAt && (
+                  <span>
+                    {new Date(realLiveUpdatedAt).toLocaleTimeString([], {
+                      hour: '2-digit',
+                      minute: '2-digit',
+                      second: '2-digit',
+                    })}
+                  </span>
+                )}
               </div>
             </div>
+          ) : (
+            sc && (
+              <div className="mt-3 rounded-2xl border border-slate-800 bg-slate-900/90 p-3">
+                <div className="flex flex-wrap items-baseline justify-between gap-2">
+                  <div className="flex items-baseline gap-2.5">
+                    <span className="rounded-md bg-emerald-500/15 px-2 py-0.5 text-xs font-bold text-emerald-400">
+                      {sc.battingTeam}
+                    </span>
+                    <span className="text-2xl font-extrabold tracking-tight text-white">
+                      {sc.runs}/{sc.wickets}
+                    </span>
+                    <span className="text-sm font-medium text-slate-400">({sc.overs} ov)</span>
+                  </div>
+
+                  <div className="flex items-center gap-3 text-xs text-slate-300">
+                    <span>
+                      RR <strong className="text-white">{sc.runRate}</strong>
+                    </span>
+                    {match?.targetRuns && (
+                      <span className="rounded-md bg-amber-500/15 px-2 py-0.5 font-semibold text-amber-300">
+                        Target {match.targetRuns}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+                  <div className="truncate">
+                    {sc.striker && (
+                      <span>
+                        <strong className="text-slate-200">{sc.striker}*</strong> &amp;{' '}
+                        {sc.nonStriker}
+                      </span>
+                    )}
+                    {sc.currentBowler && (
+                      <span className="ml-2 text-slate-500">· Bowler: {sc.currentBowler}</span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1">
+                    {sc.currentOverBalls.map((b, i) => (
+                      <span
+                        key={i}
+                        className={`inline-flex h-5 min-w-[20px] items-center justify-center rounded-full px-1 text-[10px] font-bold ${
+                          b === 'W'
+                            ? 'bg-rose-500 text-white'
+                            : b === '6'
+                            ? 'bg-emerald-500 text-slate-950'
+                            : b === '4'
+                            ? 'bg-sky-500 text-slate-950'
+                            : 'bg-slate-800 text-slate-300'
+                        }`}
+                      >
+                        {b === '0' ? '•' : b}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            )
           )}
 
           {/* Navigation Tabs */}

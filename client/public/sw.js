@@ -1,4 +1,4 @@
-const CACHE_NAME = 'krikbuzz-shell-v2';
+const CACHE_NAME = 'krikbuzz-shell-v3';
 const SHELL_URLS = ['/', '/index.html', '/manifest.json'];
 
 self.addEventListener('install', (event) => {
