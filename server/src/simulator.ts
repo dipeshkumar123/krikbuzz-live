@@ -212,13 +212,15 @@ export class MatchSimulator {
       // Broadcast ball immediately (never blocked by AI)
     this.hub.publish({ type: 'ball', matchId, data: ball });
 
-    // Non-blocking AI commentary enrichment
-    void generateAiBallCommentary(ball).then((aiLine) => {
-      if (aiLine) {
-        this.db.prepare('UPDATE balls SET commentary = ? WHERE match_id = ? AND seq = ?').run(aiLine, matchId, ball.seq);
-        this.hub.publish({ type: 'commentary', matchId, seq: ball.seq, commentary: aiLine });
-      }
-    });
+    // Non-blocking AI commentary enrichment (only on key events or every 3rd ball to preserve LLM rate limit)
+    if (ball.isWicket || ball.runsOffBat >= 4 || ball.seq % 3 === 0) {
+      void generateAiBallCommentary(ball).then((aiLine) => {
+        if (aiLine) {
+          this.db.prepare('UPDATE balls SET commentary = ? WHERE match_id = ? AND seq = ?').run(aiLine, matchId, ball.seq);
+          this.hub.publish({ type: 'commentary', matchId, seq: ball.seq, commentary: aiLine });
+        }
+      });
+    }
 
     // Update batter rotation
     if (isWicket) {

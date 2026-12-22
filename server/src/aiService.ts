@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { config } from './config.js';
 import { getMatchInfo } from './matchEngine.js';
+import { fetchRealLiveMatches } from './liveFeed.js';
 import type { BallRecord, InningsScore } from './types.js';
 
 const BLOCKED_TERMS = [
@@ -293,10 +294,16 @@ export async function answerMatchQuestion(
   };
 
   // Try LLM first if configured, with strict grounding instruction
+  const liveFeed = await fetchRealLiveMatches().catch(() => ({ matches: [] }));
+  const factsWithLive = {
+    ...facts,
+    realLiveMatches: liveFeed.matches.slice(0, 8).map((m) => m.title),
+  };
+
   const llmAnswer = await callLlm(
     'You are Krikbuzz AI. Answer the user question using ONLY the exact numbers, names, and facts in the provided JSON. Never invent, extrapolate, or guess any number. If the JSON does not contain enough information to answer the question, reply: "I cannot answer that from the stored match data."',
-    `Match Data:\n${JSON.stringify(facts)}\n\nQuestion: ${q}`,
-    4000
+    `Match Data:\n${JSON.stringify(factsWithLive)}\n\nQuestion: ${q}`,
+    5000
   );
   if (llmAnswer) {
     return llmAnswer;
@@ -304,6 +311,19 @@ export async function answerMatchQuestion(
 
   // Deterministic grounded fallback (zero hallucination)
   const lower = q.toLowerCase();
+  if (lower.includes('live match') || lower.includes('other match') || lower.includes('real match')) {
+    if (liveFeed.matches.length === 0) {
+      return `Currently tracking ${match.title} (${match.status}: ${match.scorecard.battingTeam} ${match.scorecard.runs}/${match.scorecard.wickets} in ${match.scorecard.overs} ov).`;
+    }
+    const list = liveFeed.matches
+      .slice(0, 5)
+      .map((m) => m.title)
+      .join(' | ');
+    return `Live matches right now: ${list}`;
+  }
+  if (/\b(is|match)\b.*\blive\b|\bstatus\b/i.test(q)) {
+    return `Yes, ${match.title} is ${match.status}: ${match.scorecard.battingTeam} is ${match.scorecard.runs}/${match.scorecard.wickets} in ${match.scorecard.overs} overs (RR ${match.scorecard.runRate}).`;
+  }
   if (lower.includes('top scorer') || lower.includes('most runs') || lower.includes('highest score')) {
     if (!topScorer) return 'No batsman has scored yet.';
     return `The top scorer is ${topScorer.name} with ${topScorer.runs} runs off ${topScorer.balls} balls (${topScorer.fours} fours, ${topScorer.sixes} sixes, SR ${topScorer.strikeRate}).`;
@@ -312,7 +332,7 @@ export async function answerMatchQuestion(
     if (!topWicketTaker) return 'No bowling figures recorded yet.';
     return `The leading bowler is ${topWicketTaker.name} with ${topWicketTaker.wickets} wicket(s) for ${topWicketTaker.runsConceded} runs in ${topWicketTaker.overs} overs (Econ ${topWicketTaker.economy}).`;
   }
-  if (lower.includes('run rate') || lower.includes('rr')) {
+  if (lower.includes('run rate') || /\brr\b/i.test(q)) {
     return `${match.scorecard.battingTeam}'s current run rate is ${match.scorecard.runRate} (${match.scorecard.runs}/${match.scorecard.wickets} in ${match.scorecard.overs} overs).`;
   }
   if (lower.includes('target') || lower.includes('need')) {
