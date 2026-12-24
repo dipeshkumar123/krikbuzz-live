@@ -310,11 +310,22 @@ export async function answerMatchQuestion(
     selectedMatchId ? fetchRealMatchDetail(selectedMatchId).catch(() => null) : Promise.resolve(null),
   ]);
 
-  const factsWithLive = {
-    demoMatch: facts,
-    currentlySelectedLiveMatch: selectedRealDetail || selectedMatchTitle || null,
-    realLiveMatches: liveFeed.matches.slice(0, 12).map((m) => m.title),
-  };
+  const factsWithLive = selectedRealDetail
+    ? {
+        selectedLiveMatch: {
+          description: selectedRealDetail.description,
+          status: selectedRealDetail.status,
+          innings: selectedRealDetail.innings,
+          currentBatters: selectedRealDetail.currentBatters,
+          currentBowlers: selectedRealDetail.currentBowlers,
+        },
+        realLiveMatches: liveFeed.matches.slice(0, 6).map((m) => m.title),
+      }
+    : {
+        demoMatch: facts,
+        currentlySelectedLiveMatch: selectedMatchTitle || null,
+        realLiveMatches: liveFeed.matches.slice(0, 8).map((m) => m.title),
+      };
 
   const llmAnswer = await callLlm(
     'You are Krikbuzz AI. Answer the user question clearly and concisely using ONLY the exact numbers, names, and facts in the provided JSON. ' +
@@ -330,6 +341,46 @@ export async function answerMatchQuestion(
 
   // Deterministic grounded fallback (zero hallucination)
   const lower = q.toLowerCase();
+
+  // If a real live match is selected and we have its live ESPNcricinfo details, answer from it
+  if (selectedRealDetail) {
+    const latestInn = selectedRealDetail.innings[selectedRealDetail.innings.length - 1];
+    if (lower.includes('batter') || lower.includes('batsman') || lower.includes('batting')) {
+      if (selectedRealDetail.currentBatters.length > 0) {
+        const list = selectedRealDetail.currentBatters
+          .map((b) => `${b.name} ${b.runs} (${b.balls}b, ${b.fours}x4, ${b.sixes}x6, SR ${b.strikeRate})`)
+          .join('; ');
+        return `Current batters (${selectedRealDetail.description || selectedMatchTitle}): ${list}.`;
+      }
+      return `No active batters listed right now for ${selectedMatchTitle || selectedRealDetail.description}. Status: ${selectedRealDetail.status || 'In progress'}.`;
+    }
+    if (lower.includes('bowler') || lower.includes('bowling')) {
+      if (selectedRealDetail.currentBowlers.length > 0) {
+        const list = selectedRealDetail.currentBowlers
+          .map((bw) => `${bw.name} ${bw.overs} ov, ${bw.wickets}/${bw.runsConceded} (Econ ${bw.economy})`)
+          .join('; ');
+        return `Current bowlers (${selectedRealDetail.description || selectedMatchTitle}): ${list}.`;
+      }
+      return `No active bowlers listed right now for ${selectedMatchTitle || selectedRealDetail.description}. Status: ${selectedRealDetail.status || 'In progress'}.`;
+    }
+    if (lower.includes('win') || lower.includes('winner')) {
+      const summary = selectedRealDetail.innings
+        .map((i) => `${i.teamName} ${i.runs}/${i.wickets} (${i.overs} ov)`)
+        .join(' vs ');
+      return `Live situation: ${summary || selectedMatchTitle}. ${selectedRealDetail.status ? `Status: ${selectedRealDetail.status}. ` : ''}I can't predict the final winner from live data alone.`;
+    }
+    if (lower.includes('run rate') || /\brr\b/i.test(q)) {
+      if (latestInn) {
+        return `${latestInn.teamName} is ${latestInn.runs}/${latestInn.wickets} in ${latestInn.overs} overs (Run Rate: ${latestInn.runRate}).`;
+      }
+    }
+    if (lower.includes('score') || lower.includes('status') || lower.includes('wickets') || lower.includes('overs')) {
+      const summary = selectedRealDetail.innings
+        .map((i) => `${i.teamName} ${i.runs}/${i.wickets} (${i.overs} ov, RR ${i.runRate})`)
+        .join(' | ');
+      return `${summary || selectedMatchTitle}${selectedRealDetail.status ? ` — ${selectedRealDetail.status}` : ''}.`;
+    }
+  }
 
   // Check if question asks about a specific real live match/team from ESPNcricinfo feed
   const matchedLive = liveFeed.matches.find((m) => {

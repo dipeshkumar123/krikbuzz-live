@@ -212,8 +212,8 @@ export class MatchSimulator {
       // Broadcast ball immediately (never blocked by AI)
     this.hub.publish({ type: 'ball', matchId, data: ball });
 
-    // Non-blocking AI commentary enrichment (only on key events or every 3rd ball to preserve LLM rate limit)
-    if (ball.isWicket || ball.runsOffBat >= 4 || ball.seq % 3 === 0) {
+    // Non-blocking AI commentary enrichment (only on wickets or every 6th ball to preserve Groq free-tier quota)
+    if (ball.isWicket || ball.seq % 6 === 0) {
       void generateAiBallCommentary(ball).then((aiLine) => {
         if (aiLine) {
           this.db.prepare('UPDATE balls SET commentary = ? WHERE match_id = ? AND seq = ?').run(aiLine, matchId, ball.seq);
