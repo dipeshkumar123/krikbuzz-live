@@ -123,6 +123,7 @@ export default function App() {
   const lastSeqRef = useRef<number>(balls.length > 0 ? balls[balls.length - 1].seq : 0);
   const wicketAlertsRef = useRef(wicketAlerts);
   wicketAlertsRef.current = wicketAlerts;
+  const userPickedDemoRef = useRef(false);
 
   const refreshMatch = useCallback(async () => {
     try {
@@ -254,9 +255,20 @@ export default function App() {
         setRealLiveMatches(merged);
         setRealLiveSource(data.source || '');
         setRealLiveUpdatedAt(data.fetchedAt || new Date().toISOString());
-        setSelectedRealMatch((prev) =>
-          prev ? merged.find((m) => m.id === prev.id) || prev : null
-        );
+        setSelectedRealMatch((prev) => {
+          if (prev) {
+            return merged.find((m) => m.id === prev.id) || prev;
+          }
+          if (!userPickedDemoRef.current && merged.length > 0) {
+            const pick =
+              merged.find((m) => m.isLiveNow && m.category === 'international') ||
+              merged.find((m) => m.isLiveNow) ||
+              merged.find((m) => m.category === 'international') ||
+              merged[0];
+            return pick || null;
+          }
+          return null;
+        });
       } catch {
         // ignore offline
       } finally {
@@ -715,7 +727,10 @@ export default function App() {
                   </a>
                   <button
                     type="button"
-                    onClick={() => setSelectedRealMatch(null)}
+                    onClick={() => {
+                      userPickedDemoRef.current = true;
+                      setSelectedRealMatch(null);
+                    }}
                     className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-[11px] font-semibold text-slate-300 transition hover:border-amber-400 hover:text-amber-300"
                   >
                     Demo Sim
@@ -931,7 +946,15 @@ export default function App() {
                     <button
                       key={rm.id}
                       type="button"
-                      onClick={() => setSelectedRealMatch(isSelected ? null : rm)}
+                      onClick={() => {
+                        if (isSelected) {
+                          userPickedDemoRef.current = true;
+                          setSelectedRealMatch(null);
+                        } else {
+                          userPickedDemoRef.current = false;
+                          setSelectedRealMatch(rm);
+                        }
+                      }}
                       className={`rounded-xl border p-2.5 text-left transition ${
                         isSelected
                           ? 'border-emerald-400 bg-emerald-500/15'
@@ -1259,7 +1282,10 @@ export default function App() {
                     </span>
                     <button
                       type="button"
-                      onClick={() => setSelectedRealMatch(null)}
+                      onClick={() => {
+                        userPickedDemoRef.current = true;
+                        setSelectedRealMatch(null);
+                      }}
                       className="rounded-lg bg-amber-500 px-2.5 py-1 text-[11px] font-bold text-slate-950 hover:bg-amber-400"
                     >
                       Switch to Demo Sim

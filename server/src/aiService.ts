@@ -164,7 +164,7 @@ export async function moderateChatText(text: string): Promise<{ allowed: boolean
   const llmVerdict = await callLlm(
     'You are a strict chat moderator for a sports fan chat. Reply ONLY with "ALLOW" or "BLOCK: <short reason>" if the message contains harassment, hate speech, slurs, threats, or severe profanity.',
     cleaned,
-    2000
+    800
   );
   if (llmVerdict && llmVerdict.toUpperCase().startsWith('BLOCK')) {
     return {
