@@ -181,23 +181,90 @@ export default function App() {
     }
   }, []);
 
-  const refreshRealLive = useCallback(async (force = false) => {
-    try {
-      const data = await apiFetch<{ matches: RealLiveMatch[]; source: string; fetchedAt?: string }>(
-        `/api/live-scores${force ? '?refresh=1' : ''}`
-      );
-      setRealLiveMatches(data.matches || []);
-      setRealLiveSource(data.source || '');
-      setRealLiveUpdatedAt(data.fetchedAt || new Date().toISOString());
-      setSelectedRealMatch((prev) =>
-        prev ? (data.matches || []).find((m) => m.id === prev.id) || prev : null
-      );
-    } catch {
-      // ignore offline
-    } finally {
-      setLoadingRealLive(false);
-    }
+  const fetchClientSideOtherSports = useCallback(async (): Promise<RealLiveMatch[]> => {
+    const feeds = [
+      { category: 'football' as const, label: 'EPL', url: 'https://site.api.espn.com/apis/site/v2/sports/soccer/eng.1/scoreboard' },
+      { category: 'football' as const, label: 'UCL', url: 'https://site.api.espn.com/apis/site/v2/sports/soccer/uefa.champions/scoreboard' },
+      { category: 'nba' as const, label: 'NBA', url: 'https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard' },
+      { category: 'nfl' as const, label: 'NFL', url: 'https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard' },
+      { category: 'tennis' as const, label: 'ATP', url: 'https://site.api.espn.com/apis/site/v2/sports/tennis/atp/scoreboard' },
+    ];
+    const updatedAt = new Date().toISOString();
+    const results = await Promise.all(
+      feeds.map(async (f) => {
+        try {
+          const r = await fetch(f.url);
+          if (!r.ok) return [];
+          const d = (await r.json()) as { events?: Array<Record<string, unknown>> };
+          const events = Array.isArray(d.events) ? d.events : [];
+          return events.slice(0, 6).map((ev) => {
+            const st = (ev.status || {}) as { type?: { state?: string; shortDetail?: string } };
+            const state = st.type?.state || 'pre';
+            const detail = st.type?.shortDetail || '';
+            const comps = Array.isArray(ev.competitions)
+              ? (ev.competitions[0] as {
+                  competitors?: Array<{
+                    team?: { shortDisplayName?: string; displayName?: string };
+                    score?: string;
+                  }>;
+                })
+              : undefined;
+            const competitors = comps?.competitors || [];
+            let title = String(ev.name || ev.shortName || 'Match');
+            if (competitors.length >= 2) {
+              const t1 = competitors[0].team?.shortDisplayName || competitors[0].team?.displayName || 'Team 1';
+              const t2 = competitors[1].team?.shortDisplayName || competitors[1].team?.displayName || 'Team 2';
+              const s1 = competitors[0].score;
+              const s2 = competitors[1].score;
+              title = state === 'pre' ? `${t1} v ${t2}` : `${t1} ${s1 ?? ''} v ${t2} ${s2 ?? ''}`.replace(/\s+/g, ' ').trim();
+            }
+            const links = Array.isArray(ev.links) ? (ev.links as Array<{ href?: string }>) : [];
+            return {
+              id: `${f.category}-${ev.id}`,
+              title,
+              link: links[0]?.href || 'https://www.espn.com/',
+              category: f.category,
+              isLiveNow: state === 'in',
+              statusText: `${f.label} · ${detail}`,
+              updatedAt,
+            } satisfies RealLiveMatch;
+          });
+        } catch {
+          return [];
+        }
+      })
+    );
+    return results.flat().sort((a, b) => Number(Boolean(b.isLiveNow)) - Number(Boolean(a.isLiveNow)));
   }, []);
+
+  const refreshRealLive = useCallback(
+    async (force = false) => {
+      try {
+        const [data, clientOther] = await Promise.all([
+          apiFetch<{ matches: RealLiveMatch[]; source: string; fetchedAt?: string }>(
+            `/api/live-scores${force ? '?refresh=1' : ''}`
+          ),
+          fetchClientSideOtherSports(),
+        ]);
+        const serverMatches = data.matches || [];
+        const hasServerOther = serverMatches.some((m) =>
+          ['football', 'nba', 'nfl', 'tennis'].includes(m.category || '')
+        );
+        const merged = hasServerOther ? serverMatches : [...serverMatches, ...clientOther];
+        setRealLiveMatches(merged);
+        setRealLiveSource(data.source || '');
+        setRealLiveUpdatedAt(data.fetchedAt || new Date().toISOString());
+        setSelectedRealMatch((prev) =>
+          prev ? merged.find((m) => m.id === prev.id) || prev : null
+        );
+      } catch {
+        // ignore offline
+      } finally {
+        setLoadingRealLive(false);
+      }
+    },
+    [fetchClientSideOtherSports]
+  );
 
   useEffect(() => {
     void refreshMatch();
