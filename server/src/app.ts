@@ -330,7 +330,16 @@ export function createApp(db: DatabaseSync, hub?: WsHub, simulator?: MatchSimula
     const selectedMatchTitle = req.body?.selectedMatchTitle
       ? String(req.body.selectedMatchTitle)
       : undefined;
-    const answer = await answerMatchQuestion(db, matchId, question, selectedMatchTitle);
+    const selectedMatchId = req.body?.selectedMatchId
+      ? String(req.body.selectedMatchId)
+      : undefined;
+    const answer = await answerMatchQuestion(
+      db,
+      matchId,
+      question,
+      selectedMatchTitle,
+      selectedMatchId
+    );
     res.json({ answer });
   });
 

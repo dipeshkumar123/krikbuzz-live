@@ -402,6 +402,7 @@ export default function App() {
         body: JSON.stringify({
           question: q,
           selectedMatchTitle: selectedRealMatch?.title,
+          selectedMatchId: selectedRealMatch?.id,
         }),
       });
       setAskHistory((prev) => [{ q, a: res.answer }, ...prev]);

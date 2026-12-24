@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { config } from './config.js';
 import { getMatchInfo } from './matchEngine.js';
-import { fetchRealLiveMatches } from './liveFeed.js';
+import { fetchRealLiveMatches, fetchRealMatchDetail } from './liveFeed.js';
 import type { BallRecord, InningsScore } from './types.js';
 
 const BLOCKED_TERMS = [
@@ -243,7 +243,8 @@ export async function answerMatchQuestion(
   db: DatabaseSync,
   matchId: string,
   question: string,
-  selectedMatchTitle?: string
+  selectedMatchTitle?: string,
+  selectedMatchId?: string
 ): Promise<string> {
   const q = (question || '').trim();
   if (!q) {
@@ -304,15 +305,22 @@ export async function answerMatchQuestion(
     topWicketTaker: topWicketTaker || null,
   };
 
-  const liveFeed = await fetchRealLiveMatches().catch(() => ({ matches: [] }));
+  const [liveFeed, selectedRealDetail] = await Promise.all([
+    fetchRealLiveMatches().catch(() => ({ matches: [] })),
+    selectedMatchId ? fetchRealMatchDetail(selectedMatchId).catch(() => null) : Promise.resolve(null),
+  ]);
+
   const factsWithLive = {
-    ...facts,
-    currentlySelectedLiveMatch: selectedMatchTitle || null,
+    demoMatch: facts,
+    currentlySelectedLiveMatch: selectedRealDetail || selectedMatchTitle || null,
     realLiveMatches: liveFeed.matches.slice(0, 12).map((m) => m.title),
   };
 
   const llmAnswer = await callLlm(
-    'You are Krikbuzz AI. Answer the user question using ONLY the exact numbers, names, and facts in the provided JSON (which includes the live demo scorecard and realLiveMatches from ESPNcricinfo). Never invent, extrapolate, or predict future winners/schedules. If the JSON does not contain enough information to answer, reply clearly what data is missing.',
+    'You are Krikbuzz AI. Answer the user question clearly and concisely using ONLY the exact numbers, names, and facts in the provided JSON. ' +
+      'If `currentlySelectedLiveMatch` is present, prioritize answering about that match when the user asks about the current/selected match, its score, batters, bowlers, or status. ' +
+      'If asked who will win, NEVER guess or invent odds—instead state the current match situation (scores/status/lead/target) from the JSON and note that a final winner cannot be predicted from live data alone. ' +
+      'If the JSON does not contain the requested information (e.g. tomorrow schedule, weather, pitch, salary), clearly say it is not in the match data.',
     `Match Data:\n${JSON.stringify(factsWithLive)}\n\nQuestion: ${q}`,
     6000
   );
