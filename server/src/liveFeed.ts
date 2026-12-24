@@ -367,10 +367,16 @@ export async function fetchOtherSportsMatches(force = false): Promise<RealLiveMa
   const results = await Promise.all(
     SPORTS_FEEDS.map(async (feed) => {
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 4000);
+      const timer = setTimeout(() => controller.abort(), 8000);
       try {
-        const res = await fetch(feed.url, { signal: controller.signal });
-        if (!res.ok) return [];
+        const res = await fetch(feed.url, {
+          signal: controller.signal,
+          headers: { 'User-Agent': 'Mozilla/5.0 (compatible; KrikbuzzLive/1.0)' },
+        });
+        if (!res.ok) {
+          console.warn(`Sports feed ${feed.label} failed: ${res.status}`);
+          return [];
+        }
         const data = (await res.json()) as { events?: Array<Record<string, unknown>> };
         const events = Array.isArray(data.events) ? data.events : [];
         return events.slice(0, 6).map((ev) => {
