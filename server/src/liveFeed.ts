@@ -1,7 +1,11 @@
+export type MatchCategory = 'international' | 'league' | 'domestic';
+
 export interface RealLiveMatch {
   id: string;
   title: string;
   link: string;
+  category: MatchCategory;
+  isLiveNow: boolean;
   updatedAt: string;
 }
 
@@ -56,6 +60,80 @@ function decodeEntities(text: string): string {
     .trim();
 }
 
+const INTERNATIONAL_TEAMS = [
+  'india',
+  'australia',
+  'england',
+  'pakistan',
+  'south africa',
+  'new zealand',
+  'sri lanka',
+  'bangladesh',
+  'west indies',
+  'afghanistan',
+  'ireland',
+  'zimbabwe',
+  'nepal',
+  'scotland',
+  'netherlands',
+  'namibia',
+  'oman',
+  'uae',
+  'usa',
+  'canada',
+  'uganda',
+  'kuwait',
+  'hong kong',
+];
+
+const LEAGUE_KEYWORDS = [
+  'renegades',
+  'hurricanes',
+  'sixers',
+  'strikers',
+  'thunder',
+  'scorchers',
+  'heat',
+  'stars',
+  'singams',
+  'majhi mumbai',
+  'tiigers',
+  'superheros',
+  'risers',
+  'lions',
+  'super kings',
+  'knight riders',
+  'capitals',
+  'royals',
+  'indians',
+  'sunrisers',
+  'titans',
+  'giants',
+  'challengers',
+  'warriors',
+  'zalmi',
+  'qalandars',
+  'gladiators',
+  'sultans',
+];
+
+function classifyMatch(title: string): MatchCategory {
+  const lower = title.toLowerCase();
+  if (
+    lower.includes('women') ||
+    INTERNATIONAL_TEAMS.some((team) => new RegExp(`\\b${team}\\b`, 'i').test(lower))
+  ) {
+    // Avoid misclassifying "Hyderabad (India)" as international
+    if (!lower.includes('(india)')) {
+      return 'international';
+    }
+  }
+  if (LEAGUE_KEYWORDS.some((kw) => lower.includes(kw))) {
+    return 'league';
+  }
+  return 'domestic';
+}
+
 export function parseCricinfoRss(xml: string, updatedAt: string): RealLiveMatch[] {
   const items: RealLiveMatch[] = [];
   const itemRegex = /<item>([\s\S]*?)<\/item>/gi;
@@ -73,9 +151,28 @@ export function parseCricinfoRss(xml: string, updatedAt: string): RealLiveMatch[
     const id = idMatch ? `live-${idMatch[1]}` : `live-${items.length + 1}`;
 
     if (title) {
-      items.push({ id, title, link, updatedAt });
+      items.push({
+        id,
+        title,
+        link,
+        category: classifyMatch(title),
+        isLiveNow: title.includes('*') || /\d+\/\d+/.test(title),
+        updatedAt,
+      });
     }
   }
+
+  const order: Record<MatchCategory, number> = {
+    international: 0,
+    league: 1,
+    domestic: 2,
+  };
+  items.sort((a, b) => {
+    const catDiff = order[a.category] - order[b.category];
+    if (catDiff !== 0) return catDiff;
+    return Number(b.isLiveNow) - Number(a.isLiveNow);
+  });
+
   return items;
 }
 

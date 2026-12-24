@@ -116,6 +116,7 @@ export default function App() {
   const [selectedRealMatch, setSelectedRealMatch] = useState<RealLiveMatch | null>(null);
   const [selectedRealDetail, setSelectedRealDetail] = useState<RealMatchDetail | null>(null);
   const [loadingRealDetail, setLoadingRealDetail] = useState<boolean>(false);
+  const [realCategory, setRealCategory] = useState<'all' | 'international' | 'league' | 'domestic'>('all');
 
   const lastSeqRef = useRef<number>(balls.length > 0 ? balls[balls.length - 1].seq : 0);
   const wicketAlertsRef = useRef(wicketAlerts);
@@ -788,6 +789,41 @@ export default function App() {
             </div>
           </div>
 
+          {realLiveMatches.length > 0 && (
+            <div className="mb-2.5 flex flex-wrap gap-1.5">
+              {(
+                [
+                  { id: 'all', label: `All (${realLiveMatches.length})` },
+                  {
+                    id: 'international',
+                    label: `International (${realLiveMatches.filter((m) => m.category === 'international').length})`,
+                  },
+                  {
+                    id: 'league',
+                    label: `Leagues & Local (${realLiveMatches.filter((m) => m.category === 'league').length})`,
+                  },
+                  {
+                    id: 'domestic',
+                    label: `Domestic (${realLiveMatches.filter((m) => m.category === 'domestic' || !m.category).length})`,
+                  },
+                ] as const
+              ).map((cat) => (
+                <button
+                  key={cat.id}
+                  type="button"
+                  onClick={() => setRealCategory(cat.id)}
+                  className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold transition ${
+                    realCategory === cat.id
+                      ? 'bg-emerald-500 text-slate-950'
+                      : 'border border-slate-700 bg-slate-950/70 text-slate-300 hover:border-emerald-500/50'
+                  }`}
+                >
+                  {cat.label}
+                </button>
+              ))}
+            </div>
+          )}
+
           {loadingRealLive && realLiveMatches.length === 0 ? (
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               <div className="h-14 animate-pulse rounded-xl bg-slate-800/60" />
@@ -798,36 +834,46 @@ export default function App() {
               No live matches returned right now. Tap Refresh to check again.
             </p>
           ) : (
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              {realLiveMatches.slice(0, 8).map((rm) => {
-                const isSelected = selectedRealMatch?.id === rm.id;
-                const parts = rm.title.split(/\s+v\s+/i);
-                return (
-                  <button
-                    key={rm.id}
-                    type="button"
-                    onClick={() => setSelectedRealMatch(isSelected ? null : rm)}
-                    className={`rounded-xl border p-2.5 text-left transition ${
-                      isSelected
-                        ? 'border-emerald-400 bg-emerald-500/15'
-                        : 'border-slate-700/80 bg-slate-950/70 hover:border-emerald-500/60 hover:bg-slate-900'
-                    }`}
-                  >
-                    {parts.length === 2 ? (
-                      <div className="space-y-1 text-xs">
-                        <div className="font-semibold text-white">{parts[0].trim()}</div>
-                        <div className="text-slate-300">{parts[1].trim()}</div>
+            <div className="grid max-h-64 grid-cols-1 gap-2 overflow-y-auto pr-1 sm:grid-cols-2">
+              {realLiveMatches
+                .filter((rm) =>
+                  realCategory === 'all' ? true : (rm.category || 'domestic') === realCategory
+                )
+                .map((rm) => {
+                  const isSelected = selectedRealMatch?.id === rm.id;
+                  const parts = rm.title.split(/\s+v\s+/i);
+                  return (
+                    <button
+                      key={rm.id}
+                      type="button"
+                      onClick={() => setSelectedRealMatch(isSelected ? null : rm)}
+                      className={`rounded-xl border p-2.5 text-left transition ${
+                        isSelected
+                          ? 'border-emerald-400 bg-emerald-500/15'
+                          : 'border-slate-700/80 bg-slate-950/70 hover:border-emerald-500/60 hover:bg-slate-900'
+                      }`}
+                    >
+                      {parts.length === 2 ? (
+                        <div className="space-y-1 text-xs">
+                          <div className="font-semibold text-white">{parts[0].trim()}</div>
+                          <div className="text-slate-300">{parts[1].trim()}</div>
+                        </div>
+                      ) : (
+                        <div className="text-xs font-semibold text-white">{rm.title}</div>
+                      )}
+                      <div className="mt-1.5 flex items-center justify-between text-[10px]">
+                        <span className="uppercase tracking-wide text-slate-400">
+                          {rm.category === 'international'
+                            ? 'International'
+                            : rm.category === 'league'
+                            ? 'League / Local'
+                            : 'Domestic'}
+                        </span>
+                        <span className="text-emerald-400">{isSelected ? 'Selected' : 'Details →'}</span>
                       </div>
-                    ) : (
-                      <div className="text-xs font-semibold text-white">{rm.title}</div>
-                    )}
-                    <div className="mt-1.5 flex items-center justify-between text-[10px] text-emerald-400">
-                      <span>Real-time score</span>
-                      <span>{isSelected ? 'Selected' : 'Details →'}</span>
-                    </div>
-                  </button>
-                );
-              })}
+                    </button>
+                  );
+                })}
             </div>
           )}
 
