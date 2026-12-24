@@ -116,7 +116,9 @@ export default function App() {
   const [selectedRealMatch, setSelectedRealMatch] = useState<RealLiveMatch | null>(null);
   const [selectedRealDetail, setSelectedRealDetail] = useState<RealMatchDetail | null>(null);
   const [loadingRealDetail, setLoadingRealDetail] = useState<boolean>(false);
-  const [realCategory, setRealCategory] = useState<'all' | 'international' | 'league' | 'domestic'>('all');
+  const [realCategory, setRealCategory] = useState<
+    'all' | 'international' | 'league' | 'domestic' | 'football' | 'nba' | 'nfl' | 'tennis'
+  >('all');
 
   const lastSeqRef = useRef<number>(balls.length > 0 ? balls[balls.length - 1].seq : 0);
   const wicketAlertsRef = useRef(wicketAlerts);
@@ -806,6 +808,22 @@ export default function App() {
                     id: 'domestic',
                     label: `Domestic (${realLiveMatches.filter((m) => m.category === 'domestic' || !m.category).length})`,
                   },
+                  {
+                    id: 'football',
+                    label: `Football (${realLiveMatches.filter((m) => m.category === 'football').length})`,
+                  },
+                  {
+                    id: 'nba',
+                    label: `NBA (${realLiveMatches.filter((m) => m.category === 'nba').length})`,
+                  },
+                  {
+                    id: 'nfl',
+                    label: `NFL (${realLiveMatches.filter((m) => m.category === 'nfl').length})`,
+                  },
+                  {
+                    id: 'tennis',
+                    label: `Tennis (${realLiveMatches.filter((m) => m.category === 'tennis').length})`,
+                  },
                 ] as const
               ).map((cat) => (
                 <button
@@ -863,7 +881,9 @@ export default function App() {
                       )}
                       <div className="mt-1.5 flex items-center justify-between text-[10px]">
                         <span className="uppercase tracking-wide text-slate-400">
-                          {rm.category === 'international'
+                          {rm.statusText
+                            ? rm.statusText
+                            : rm.category === 'international'
                             ? 'International'
                             : rm.category === 'league'
                             ? 'League / Local'

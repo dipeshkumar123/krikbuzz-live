@@ -13,7 +13,11 @@ import {
 } from './auth.js';
 import { getBallsSince, getMatchInfo } from './matchEngine.js';
 import { answerMatchQuestion, moderateChatText } from './aiService.js';
-import { fetchRealLiveMatches, fetchRealMatchDetail } from './liveFeed.js';
+import {
+  fetchOtherSportsMatches,
+  fetchRealLiveMatches,
+  fetchRealMatchDetail,
+} from './liveFeed.js';
 import { config } from './config.js';
 import type { WsHub } from './wsHub.js';
 import type { MatchSimulator } from './simulator.js';
@@ -34,11 +38,18 @@ export function createApp(db: DatabaseSync, hub?: WsHub, simulator?: MatchSimula
     res.json({ status: 'ok' });
   });
 
-  // Real-time live cricket scores (fetched from ESPNcricinfo live RSS, not stored in DB)
+  // Real-time live cricket + world sports scores (fetched live from ESPNcricinfo & ESPN, not stored in DB)
   app.get('/api/live-scores', async (req, res) => {
     const force = req.query.refresh === '1';
-    const data = await fetchRealLiveMatches(force);
-    res.json(data);
+    const [cricketData, otherSports] = await Promise.all([
+      fetchRealLiveMatches(force),
+      fetchOtherSportsMatches(force),
+    ]);
+    res.json({
+      ...cricketData,
+      matches: [...cricketData.matches, ...otherSports],
+      source: 'ESPNcricinfo & ESPN Live',
+    });
   });
 
   app.get('/api/live-scores/:id', async (req, res) => {

@@ -1,4 +1,4 @@
-export type MatchCategory = 'international' | 'league' | 'domestic';
+export type MatchCategory = 'international' | 'league' | 'domestic' | 'football' | 'nba' | 'nfl' | 'tennis';
 
 export interface RealLiveMatch {
   id: string;
@@ -6,6 +6,7 @@ export interface RealLiveMatch {
   link: string;
   category: MatchCategory;
   isLiveNow: boolean;
+  statusText?: string;
   updatedAt: string;
 }
 
@@ -162,13 +163,13 @@ export function parseCricinfoRss(xml: string, updatedAt: string): RealLiveMatch[
     }
   }
 
-  const order: Record<MatchCategory, number> = {
+  const order: Partial<Record<MatchCategory, number>> = {
     international: 0,
     league: 1,
     domestic: 2,
   };
   items.sort((a, b) => {
-    const catDiff = order[a.category] - order[b.category];
+    const catDiff = (order[a.category] ?? 9) - (order[b.category] ?? 9);
     if (catDiff !== 0) return catDiff;
     return Number(b.isLiveNow) - Number(a.isLiveNow);
   });
@@ -323,4 +324,107 @@ export async function fetchRealMatchDetail(matchId: string): Promise<RealMatchDe
   } finally {
     clearTimeout(timer);
   }
+}
+
+const SPORTS_FEEDS: Array<{ category: MatchCategory; label: string; url: string }> = [
+  {
+    category: 'football',
+    label: 'EPL',
+    url: 'https://site.api.espn.com/apis/site/v2/sports/soccer/eng.1/scoreboard',
+  },
+  {
+    category: 'football',
+    label: 'UCL',
+    url: 'https://site.api.espn.com/apis/site/v2/sports/soccer/uefa.champions/scoreboard',
+  },
+  {
+    category: 'nba',
+    label: 'NBA',
+    url: 'https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard',
+  },
+  {
+    category: 'nfl',
+    label: 'NFL',
+    url: 'https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard',
+  },
+  {
+    category: 'tennis',
+    label: 'ATP',
+    url: 'https://site.api.espn.com/apis/site/v2/sports/tennis/atp/scoreboard',
+  },
+];
+
+let cachedOtherSports: RealLiveMatch[] = [];
+let lastOtherSportsAt = 0;
+
+export async function fetchOtherSportsMatches(force = false): Promise<RealLiveMatch[]> {
+  const now = Date.now();
+  if (!force && cachedOtherSports.length > 0 && now - lastOtherSportsAt < 20_000) {
+    return cachedOtherSports;
+  }
+
+  const updatedAt = new Date().toISOString();
+  const results = await Promise.all(
+    SPORTS_FEEDS.map(async (feed) => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 4000);
+      try {
+        const res = await fetch(feed.url, { signal: controller.signal });
+        if (!res.ok) return [];
+        const data = (await res.json()) as { events?: Array<Record<string, unknown>> };
+        const events = Array.isArray(data.events) ? data.events : [];
+        return events.slice(0, 6).map((ev) => {
+          const statusObj = (ev.status || {}) as {
+            type?: { state?: string; shortDetail?: string };
+          };
+          const state = statusObj.type?.state || 'pre';
+          const statusText = statusObj.type?.shortDetail || '';
+          const comps = Array.isArray(ev.competitions)
+            ? (ev.competitions[0] as {
+                competitors?: Array<{
+                  team?: { shortDisplayName?: string; displayName?: string };
+                  score?: string;
+                }>;
+              })
+            : undefined;
+          const competitors = comps?.competitors || [];
+          let title = String(ev.name || ev.shortName || 'Match');
+          if (competitors.length >= 2) {
+            const t1 = competitors[0].team?.shortDisplayName || competitors[0].team?.displayName || 'Team 1';
+            const t2 = competitors[1].team?.shortDisplayName || competitors[1].team?.displayName || 'Team 2';
+            const s1 = competitors[0].score;
+            const s2 = competitors[1].score;
+            title =
+              state === 'pre'
+                ? `${t1} v ${t2}`
+                : `${t1} ${s1 ?? ''} v ${t2} ${s2 ?? ''}`.replace(/\s+/g, ' ').trim();
+          }
+          const links = Array.isArray(ev.links)
+            ? (ev.links as Array<{ href?: string }>)
+            : [];
+          return {
+            id: `${feed.category}-${ev.id}`,
+            title,
+            link: links[0]?.href || 'https://www.espn.com/',
+            category: feed.category,
+            isLiveNow: state === 'in',
+            statusText: `${feed.label} · ${statusText}`,
+            updatedAt,
+          } satisfies RealLiveMatch;
+        });
+      } catch {
+        return [];
+      } finally {
+        clearTimeout(timer);
+      }
+    })
+  );
+
+  const flat = results.flat();
+  if (flat.length > 0) {
+    flat.sort((a, b) => Number(b.isLiveNow) - Number(a.isLiveNow));
+    cachedOtherSports = flat;
+    lastOtherSportsAt = now;
+  }
+  return cachedOtherSports;
 }

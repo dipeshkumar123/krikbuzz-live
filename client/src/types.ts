@@ -125,7 +125,14 @@ export interface InningsSummary {
   highlights: string[];
 }
 
-export type MatchCategory = 'international' | 'league' | 'domestic';
+export type MatchCategory =
+  | 'international'
+  | 'league'
+  | 'domestic'
+  | 'football'
+  | 'nba'
+  | 'nfl'
+  | 'tennis';
 
 export interface RealLiveMatch {
   id: string;
@@ -133,6 +140,7 @@ export interface RealLiveMatch {
   link: string;
   category?: MatchCategory;
   isLiveNow?: boolean;
+  statusText?: string;
   updatedAt: string;
 }
 
