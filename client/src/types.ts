@@ -131,3 +131,39 @@ export interface RealLiveMatch {
   link: string;
   updatedAt: string;
 }
+
+export interface RealMatchDetail {
+  id: string;
+  description: string;
+  status: string;
+  innings: Array<{
+    inningsNumber: number;
+    teamName: string;
+    runs: number;
+    wickets: number;
+    overs: string;
+    runRate: number;
+    target: number | null;
+  }>;
+  currentBatters: Array<{
+    name: string;
+    runs: number;
+    balls: number;
+    fours: number;
+    sixes: number;
+    strikeRate: string;
+  }>;
+  currentBowlers: Array<{
+    name: string;
+    overs: string;
+    runsConceded: number;
+    wickets: number;
+    economy: string;
+  }>;
+  recentBalls: Array<{
+    over: string;
+    players: string;
+    event: string;
+    text: string;
+  }>;
+}

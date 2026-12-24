@@ -29,6 +29,7 @@ import type {
   PredictionBucket,
   PredictionItem,
   RealLiveMatch,
+  RealMatchDetail,
   User,
 } from './types.ts';
 
@@ -113,6 +114,8 @@ export default function App() {
   const [realLiveUpdatedAt, setRealLiveUpdatedAt] = useState<string>('');
   const [loadingRealLive, setLoadingRealLive] = useState<boolean>(true);
   const [selectedRealMatch, setSelectedRealMatch] = useState<RealLiveMatch | null>(null);
+  const [selectedRealDetail, setSelectedRealDetail] = useState<RealMatchDetail | null>(null);
+  const [loadingRealDetail, setLoadingRealDetail] = useState<boolean>(false);
 
   const lastSeqRef = useRef<number>(balls.length > 0 ? balls[balls.length - 1].seq : 0);
   const wicketAlertsRef = useRef(wicketAlerts);
@@ -205,6 +208,33 @@ export default function App() {
   useEffect(() => {
     void refreshPredictions();
   }, [refreshPredictions]);
+
+  useEffect(() => {
+    if (!selectedRealMatch) {
+      setSelectedRealDetail(null);
+      return;
+    }
+    let cancelled = false;
+    const fetchDetail = async () => {
+      setLoadingRealDetail(true);
+      try {
+        const res = await apiFetch<{ detail: RealMatchDetail }>(
+          `/api/live-scores/${selectedRealMatch.id}`
+        );
+        if (!cancelled) setSelectedRealDetail(res.detail);
+      } catch {
+        // ignore transient error
+      } finally {
+        if (!cancelled) setLoadingRealDetail(false);
+      }
+    };
+    void fetchDetail();
+    const timer = window.setInterval(() => void fetchDetail(), 15_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [selectedRealMatch]);
 
   // Online / Offline listeners
   useEffect(() => {
@@ -841,78 +871,268 @@ export default function App() {
           <>
             {/* LIVE FEED TAB */}
             {activeTab === 'feed' && (
-              <section aria-label="Live ball-by-ball feed" className="space-y-3">
-                {summaries.length > 0 && (
-                  <div className="rounded-2xl border border-emerald-500/30 bg-emerald-950/20 p-4">
-                    <div className="mb-2 flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-emerald-400">
-                      <Sparkles className="h-4 w-4" />
-                      AI Innings Highlights · {summaries[0].battingTeam} ({summaries[0].totalRuns}/
-                      {summaries[0].totalWickets})
+              selectedRealMatch ? (
+                <section aria-label="Real-time live match feed" className="space-y-3">
+                  <div className="rounded-2xl border border-emerald-500/30 bg-slate-900/70 p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="text-xs font-bold uppercase tracking-wider text-emerald-400">
+                          Real-Time Match Feed
+                        </div>
+                        <div className="mt-0.5 text-sm font-semibold text-white">
+                          {selectedRealDetail?.description || selectedRealMatch.title}
+                        </div>
+                      </div>
+                      <a
+                        href={selectedRealMatch.link}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-emerald-400"
+                      >
+                        ESPNcricinfo ↗
+                      </a>
                     </div>
-                    <ul className="space-y-1 text-xs text-slate-200">
-                      {summaries[0].highlights.map((h, i) => (
-                        <li key={i}>• {h}</li>
-                      ))}
-                    </ul>
+                    {selectedRealDetail?.status && (
+                      <p className="mt-2 text-xs text-emerald-300">{selectedRealDetail.status}</p>
+                    )}
                   </div>
-                )}
 
-                <div aria-live="polite" className="space-y-2.5">
-                  {balls.length === 0 ? (
-                    <div className="rounded-2xl border border-slate-800 bg-slate-900/50 p-6 text-center text-sm text-slate-400">
-                      Waiting for the next delivery...
+                  {loadingRealDetail && !selectedRealDetail ? (
+                    <div className="h-24 animate-pulse rounded-2xl bg-slate-900" />
+                  ) : selectedRealDetail && selectedRealDetail.recentBalls.length > 0 ? (
+                    <div className="space-y-2.5">
+                      {selectedRealDetail.recentBalls.map((rb, idx) => (
+                        <article
+                          key={idx}
+                          className="flex items-start gap-3 rounded-2xl border border-slate-800/80 bg-slate-900/60 p-3.5"
+                        >
+                          <div className="flex flex-col items-center gap-1">
+                            <span className="text-[11px] font-semibold text-slate-400">
+                              {rb.over}
+                            </span>
+                            <span className="inline-flex min-w-[34px] items-center justify-center rounded-lg bg-slate-800 px-1.5 py-0.5 text-[10px] font-bold text-emerald-300">
+                              {rb.event || '•'}
+                            </span>
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <p className="text-xs font-semibold text-white">{rb.players}</p>
+                            {rb.text && (
+                              <p className="mt-1 text-xs leading-relaxed text-slate-300">{rb.text}</p>
+                            )}
+                          </div>
+                        </article>
+                      ))}
                     </div>
                   ) : (
-                    [...balls].reverse().map((b) => (
-                      <article
-                        key={b.seq}
-                        className="flex items-start gap-3 rounded-2xl border border-slate-800/80 bg-slate-900/60 p-3.5"
-                      >
-                        <div className="flex flex-col items-center gap-1">
-                          <span className="text-[11px] font-semibold text-slate-400">
-                            {b.over - 1}.{b.ballInOver}
-                          </span>
-                          <span
-                            className={`inline-flex h-7 min-w-[28px] items-center justify-center rounded-lg px-1.5 text-xs font-bold ${
-                              b.isWicket
-                                ? 'bg-rose-500 text-white'
-                                : b.runsOffBat === 6
-                                ? 'bg-emerald-500 text-slate-950'
-                                : b.runsOffBat === 4
-                                ? 'bg-sky-500 text-slate-950'
-                                : 'bg-slate-800 text-slate-200'
-                            }`}
-                          >
-                            {b.isWicket
-                              ? 'W'
-                              : b.extraType === 'wide'
-                              ? 'wd'
-                              : b.extraType === 'noball'
-                              ? 'nb'
-                              : b.runsOffBat + b.extras}
-                          </span>
-                        </div>
-                        <div className="min-w-0 flex-1">
-                          <p className="text-sm leading-relaxed text-slate-100">{b.commentary}</p>
-                          <p className="mt-1 text-[11px] text-slate-500">
-                            Seq #{b.seq} · {b.totalRuns}/{b.totalWickets} ({b.oversDisplay} ov)
-                          </p>
-                        </div>
-                      </article>
-                    ))
+                    <div className="rounded-2xl border border-slate-800 bg-slate-900/50 p-6 text-center text-xs text-slate-400">
+                      Live score is updating every 15s. Ball-by-ball commentary is not available for this match yet — open ESPNcricinfo for full details or switch to Demo Sim.
+                    </div>
                   )}
-                </div>
-              </section>
+                </section>
+              ) : (
+                <section aria-label="Live ball-by-ball feed" className="space-y-3">
+                  {summaries.length > 0 && (
+                    <div className="rounded-2xl border border-emerald-500/30 bg-emerald-950/20 p-4">
+                      <div className="mb-2 flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-emerald-400">
+                        <Sparkles className="h-4 w-4" />
+                        AI Innings Highlights · {summaries[0].battingTeam} ({summaries[0].totalRuns}/
+                        {summaries[0].totalWickets})
+                      </div>
+                      <ul className="space-y-1 text-xs text-slate-200">
+                        {summaries[0].highlights.map((h, i) => (
+                          <li key={i}>• {h}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  <div aria-live="polite" className="space-y-2.5">
+                    {balls.length === 0 ? (
+                      <div className="rounded-2xl border border-slate-800 bg-slate-900/50 p-6 text-center text-sm text-slate-400">
+                        Waiting for the next delivery...
+                      </div>
+                    ) : (
+                      [...balls].reverse().map((b) => (
+                        <article
+                          key={b.seq}
+                          className="flex items-start gap-3 rounded-2xl border border-slate-800/80 bg-slate-900/60 p-3.5"
+                        >
+                          <div className="flex flex-col items-center gap-1">
+                            <span className="text-[11px] font-semibold text-slate-400">
+                              {b.over - 1}.{b.ballInOver}
+                            </span>
+                            <span
+                              className={`inline-flex h-7 min-w-[28px] items-center justify-center rounded-lg px-1.5 text-xs font-bold ${
+                                b.isWicket
+                                  ? 'bg-rose-500 text-white'
+                                  : b.runsOffBat === 6
+                                  ? 'bg-emerald-500 text-slate-950'
+                                  : b.runsOffBat === 4
+                                  ? 'bg-sky-500 text-slate-950'
+                                  : 'bg-slate-800 text-slate-200'
+                              }`}
+                            >
+                              {b.isWicket
+                                ? 'W'
+                                : b.extraType === 'wide'
+                                ? 'wd'
+                                : b.extraType === 'noball'
+                                ? 'nb'
+                                : b.runsOffBat + b.extras}
+                            </span>
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <p className="text-sm leading-relaxed text-slate-100">{b.commentary}</p>
+                            <p className="mt-1 text-[11px] text-slate-500">
+                              Seq #{b.seq} · {b.totalRuns}/{b.totalWickets} ({b.oversDisplay} ov)
+                            </p>
+                          </div>
+                        </article>
+                      ))
+                    )}
+                  </div>
+                </section>
+              )
             )}
 
             {/* SCORECARD TAB */}
-            {activeTab === 'scorecard' && sc && (
-              <ScorecardPanel scorecard={sc} firstInnings={match?.firstInnings} />
+            {activeTab === 'scorecard' && (
+              selectedRealMatch ? (
+                <section aria-label="Real live scorecard" className="space-y-4">
+                  <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4">
+                    <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-sm font-bold text-white">
+                          {selectedRealDetail?.description || selectedRealMatch.title}
+                        </h3>
+                        {selectedRealDetail?.status && (
+                          <p className="mt-0.5 text-xs text-emerald-300">
+                            {selectedRealDetail.status}
+                          </p>
+                        )}
+                      </div>
+                      <a
+                        href={selectedRealMatch.link}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-emerald-400"
+                      >
+                        Full Scorecard ↗
+                      </a>
+                    </div>
+
+                    {loadingRealDetail && !selectedRealDetail ? (
+                      <div className="h-24 animate-pulse rounded-xl bg-slate-800/60" />
+                    ) : selectedRealDetail ? (
+                      <div className="space-y-4">
+                        {selectedRealDetail.innings.length > 0 && (
+                          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                            {selectedRealDetail.innings.map((inn) => (
+                              <div
+                                key={inn.inningsNumber}
+                                className="rounded-xl border border-slate-800 bg-slate-950/70 p-3"
+                              >
+                                <div className="text-xs font-semibold text-slate-400">
+                                  Innings {inn.inningsNumber} · {inn.teamName}
+                                </div>
+                                <div className="mt-1 text-lg font-extrabold text-white">
+                                  {inn.runs}/{inn.wickets}{' '}
+                                  <span className="text-xs font-normal text-slate-400">
+                                    ({inn.overs} ov · RR {inn.runRate})
+                                  </span>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {selectedRealDetail.currentBatters.length > 0 && (
+                          <div className="overflow-x-auto">
+                            <table className="w-full text-left text-xs">
+                              <thead>
+                                <tr className="border-b border-slate-800 text-slate-400">
+                                  <th className="py-1.5 pr-2 font-medium">Current Batter</th>
+                                  <th className="py-1.5 px-2 text-right font-medium">R</th>
+                                  <th className="py-1.5 px-2 text-right font-medium">B</th>
+                                  <th className="py-1.5 px-2 text-right font-medium">4s</th>
+                                  <th className="py-1.5 px-2 text-right font-medium">6s</th>
+                                  <th className="py-1.5 pl-2 text-right font-medium">SR</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-slate-800/60">
+                                {selectedRealDetail.currentBatters.map((b) => (
+                                  <tr key={b.name} className="text-slate-200">
+                                    <td className="py-1.5 pr-2 font-medium">{b.name}</td>
+                                    <td className="py-1.5 px-2 text-right font-semibold">{b.runs}</td>
+                                    <td className="py-1.5 px-2 text-right text-slate-400">{b.balls}</td>
+                                    <td className="py-1.5 px-2 text-right text-slate-400">{b.fours}</td>
+                                    <td className="py-1.5 px-2 text-right text-slate-400">{b.sixes}</td>
+                                    <td className="py-1.5 pl-2 text-right text-slate-400">{b.strikeRate}</td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+
+                        {selectedRealDetail.currentBowlers.length > 0 && (
+                          <div className="overflow-x-auto border-t border-slate-800 pt-3">
+                            <table className="w-full text-left text-xs">
+                              <thead>
+                                <tr className="border-b border-slate-800 text-slate-400">
+                                  <th className="py-1.5 pr-2 font-medium">Current Bowler</th>
+                                  <th className="py-1.5 px-2 text-right font-medium">O</th>
+                                  <th className="py-1.5 px-2 text-right font-medium">R</th>
+                                  <th className="py-1.5 px-2 text-right font-medium">W</th>
+                                  <th className="py-1.5 pl-2 text-right font-medium">Econ</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-slate-800/60">
+                                {selectedRealDetail.currentBowlers.map((bw) => (
+                                  <tr key={bw.name} className="text-slate-200">
+                                    <td className="py-1.5 pr-2 font-medium">{bw.name}</td>
+                                    <td className="py-1.5 px-2 text-right text-slate-400">{bw.overs}</td>
+                                    <td className="py-1.5 px-2 text-right text-slate-400">{bw.runsConceded}</td>
+                                    <td className="py-1.5 px-2 text-right font-semibold text-emerald-400">
+                                      {bw.wickets}
+                                    </td>
+                                    <td className="py-1.5 pl-2 text-right text-slate-400">{bw.economy}</td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <p className="text-xs text-slate-400">
+                        Detailed scorecard not available for this match yet.
+                      </p>
+                    )}
+                  </div>
+                </section>
+              ) : (
+                sc && <ScorecardPanel scorecard={sc} firstInnings={match?.firstInnings} />
+              )
             )}
 
             {/* PREDICTIONS TAB */}
             {activeTab === 'predict' && (
               <section aria-label="Over predictions" className="space-y-4">
+                {selectedRealMatch && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+                    <span>
+                      Over predictions run on the live <strong>Demo Sim ({match?.title})</strong>.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedRealMatch(null)}
+                      className="rounded-lg bg-amber-500 px-2.5 py-1 text-[11px] font-bold text-slate-950 hover:bg-amber-400"
+                    >
+                      Switch to Demo Sim
+                    </button>
+                  </div>
+                )}
                 <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4">
                   <div className="mb-2 flex items-center gap-2">
                     <Target className="h-4 w-4 text-emerald-400" />
