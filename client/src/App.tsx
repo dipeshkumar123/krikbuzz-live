@@ -18,6 +18,7 @@ import { AdminPanel } from './components/AdminPanel.tsx';
 import { AskAiPanel, type AskHistoryItem } from './components/AskAiPanel.tsx';
 import { AuthModal } from './components/AuthModal.tsx';
 import { ChatPanel } from './components/ChatPanel.tsx';
+import { FantasyQuizPanel } from './components/FantasyQuizPanel.tsx';
 import { FixturesPanel } from './components/FixturesPanel.tsx';
 import { PlayerProfileModal } from './components/PlayerProfileModal.tsx';
 import { PredictionsPanel } from './components/PredictionsPanel.tsx';
@@ -45,7 +46,7 @@ import type {
   User,
 } from './types.ts';
 
-type TabId = 'feed' | 'scorecard' | 'fixtures' | 'predict' | 'ranks' | 'chat' | 'ask' | 'admin';
+type TabId = 'feed' | 'scorecard' | 'fixtures' | 'fantasy' | 'predict' | 'ranks' | 'chat' | 'ask' | 'admin';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<TabId>('feed');
@@ -125,6 +126,19 @@ export default function App() {
   const [lang, setLang] = useState<LangCode>(() => (localStorage.getItem('krikbuzz_lang') as LangCode) || 'en');
   const langRef = useRef<LangCode>(lang);
   langRef.current = lang;
+  const [analyticsConsent, setAnalyticsConsent] = useState<'granted' | 'denied' | null>(() => {
+    const v = localStorage.getItem('krikbuzz_analytics_consent');
+    return v === 'granted' || v === 'denied' ? v : null;
+  });
+  const abVariant = useRef<'A' | 'B'>(
+    (() => {
+      const saved = localStorage.getItem('krikbuzz_ab_variant');
+      if (saved === 'A' || saved === 'B') return saved;
+      const pick = Math.random() < 0.5 ? 'A' : 'B';
+      localStorage.setItem('krikbuzz_ab_variant', pick);
+      return pick;
+    })()
+  );
 
   // Player profile modal & Highlights & Watch Party room
   const [selectedPlayer, setSelectedPlayer] = useState<{
@@ -170,6 +184,7 @@ export default function App() {
     { id: 'feed', label: t.live },
     { id: 'scorecard', label: t.scorecard },
     { id: 'fixtures', label: t.fixtures },
+    { id: 'fantasy', label: abVariant.current === 'A' ? 'Fantasy' : 'Quiz & Play' },
     { id: 'predict', label: t.predict },
     { id: 'ranks', label: t.ranks },
     { id: 'chat', label: t.chat },
@@ -605,6 +620,14 @@ export default function App() {
     recognition.onend = () => setListening(false);
     recognition.start();
   }
+
+  useEffect(() => {
+    if (analyticsConsent !== 'granted') return;
+    void apiFetch('/api/analytics/event', {
+      method: 'POST',
+      body: JSON.stringify({ eventName: `tab_view:${activeTab}`, variant: abVariant.current }),
+    }).catch(() => {});
+  }, [activeTab, analyticsConsent]);
 
   function handleTabKeyDown(e: KeyboardEvent<HTMLButtonElement>, idx: number) {
     if (e.key === 'ArrowRight') {
@@ -1280,6 +1303,16 @@ export default function App() {
               </section>
             )}
 
+            {activeTab === 'fantasy' && (
+              <section id="panel-fantasy" role="tabpanel" aria-labelledby="tab-fantasy">
+                <FantasyQuizPanel
+                  token={token}
+                  user={user}
+                  onRequireAuth={() => setShowAuth(true)}
+                />
+              </section>
+            )}
+
             {activeTab === 'predict' && (
               <section id="panel-predict" role="tabpanel" aria-labelledby="tab-predict">
                 <PredictionsPanel
@@ -1533,6 +1566,37 @@ export default function App() {
           realStats={selectedPlayer.realStats}
           onClose={() => setSelectedPlayer(null)}
         />
+      )}
+      {analyticsConsent === null && (
+        <div className="fixed inset-x-0 bottom-3 z-40 mx-auto max-w-md px-4">
+          <div className="flex items-center justify-between gap-3 rounded-2xl border border-slate-700 bg-slate-900/95 px-4 py-3 text-xs shadow-2xl backdrop-blur">
+            <span className="text-slate-300">
+              Allow privacy-friendly feature analytics to improve Krikbuzz?
+            </span>
+            <div className="flex shrink-0 gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  localStorage.setItem('krikbuzz_analytics_consent', 'denied');
+                  setAnalyticsConsent('denied');
+                }}
+                className="rounded-lg border border-slate-700 px-2.5 py-1 text-slate-300 hover:text-white"
+              >
+                No
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  localStorage.setItem('krikbuzz_analytics_consent', 'granted');
+                  setAnalyticsConsent('granted');
+                }}
+                className="rounded-lg bg-emerald-500 px-2.5 py-1 font-semibold text-slate-950 hover:bg-emerald-400"
+              >
+                Allow
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

@@ -187,6 +187,7 @@ export interface PollItem {
   question: string;
   options: string[];
   counts: number[];
+  sponsorName?: string | null;
   isOpen: boolean;
   createdAt: string;
 }

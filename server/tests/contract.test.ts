@@ -405,5 +405,47 @@ describe('Krikbuzz Live Contract & Realtime Suite', () => {
       .send({ matchId: 'demo', name: 'Test Party' });
     assert.equal(roomRes.status, 201);
     assert.ok(roomRes.body.room.code);
+
+    // Daily Quiz & Streak
+    const quizRes = await request(baseUrl).get('/api/quiz/today');
+    assert.equal(quizRes.status, 200);
+    assert.equal(quizRes.body.questions.length, 3);
+    const quizSub = await request(baseUrl)
+      .post('/api/quiz/submit')
+      .set('Authorization', `Bearer ${fanToken}`)
+      .send({ answers: {} });
+    assert.equal(quizSub.status, 200);
+    assert.equal(quizSub.body.streak, 1);
+
+    // Fantasy Cricket salary cap
+    const overCap = await request(baseUrl)
+      .post('/api/fantasy/team')
+      .set('Authorization', `Bearer ${fanToken}`)
+      .send({
+        players: ['Rohit Sharma', 'Virat Kohli', 'Suryakumar Yadav', 'Jasprit Bumrah', 'Travis Head'],
+        captain: 'Virat Kohli',
+        viceCaptain: 'Rohit Sharma',
+      });
+    assert.equal(overCap.status, 400);
+
+    const validCap = await request(baseUrl)
+      .post('/api/fantasy/team')
+      .set('Authorization', `Bearer ${fanToken}`)
+      .send({
+        players: ['Rishabh Pant', 'Arshdeep Singh', 'Josh Hazlewood', 'Mitchell Starc', 'Pat Cummins'],
+        captain: 'Rishabh Pant',
+        viceCaptain: 'Arshdeep Singh',
+      });
+    assert.equal(validCap.status, 201);
+
+    // Rewards catalog & Analytics
+    const rewardsRes = await request(baseUrl).get('/api/rewards');
+    assert.equal(rewardsRes.status, 200);
+    assert.ok(rewardsRes.body.catalog.length >= 3);
+
+    const evRes = await request(baseUrl)
+      .post('/api/analytics/event')
+      .send({ eventName: 'tab_view:fantasy', variant: 'A' });
+    assert.equal(evRes.status, 201);
   });
 });

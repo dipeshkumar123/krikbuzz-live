@@ -47,7 +47,14 @@ export function ChatPanel({
             const total = poll.counts.reduce((a, b) => a + b, 0);
             return (
               <div key={poll.id} className="rounded-2xl border border-emerald-500/30 bg-slate-900/80 p-3.5">
-                <div className="mb-2 text-xs font-bold text-white">{poll.question}</div>
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-white">{poll.question}</span>
+                  {poll.sponsorName && (
+                    <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[9px] font-bold uppercase text-amber-300">
+                      Sponsored by {poll.sponsorName}
+                    </span>
+                  )}
+                </div>
                 <div className="space-y-1.5">
                   {poll.options.map((opt, idx) => {
                     const cnt = poll.counts[idx] || 0;

@@ -255,6 +255,54 @@ function initSchema(db: DatabaseSync): void {
       sent INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS quiz_attempts (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      quiz_date TEXT NOT NULL,
+      score INTEGER NOT NULL,
+      total INTEGER NOT NULL,
+      created_at TEXT NOT NULL,
+      UNIQUE(user_id, quiz_date)
+    );
+
+    CREATE TABLE IF NOT EXISTS user_streaks (
+      user_id TEXT PRIMARY KEY,
+      current_streak INTEGER NOT NULL DEFAULT 0,
+      best_streak INTEGER NOT NULL DEFAULT 0,
+      last_quiz_date TEXT,
+      bonus_points INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS fantasy_teams (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      match_id TEXT NOT NULL,
+      cycle INTEGER NOT NULL DEFAULT 1,
+      players_json TEXT NOT NULL,
+      captain TEXT NOT NULL,
+      vice_captain TEXT NOT NULL,
+      total_credits REAL NOT NULL,
+      created_at TEXT NOT NULL,
+      UNIQUE(user_id, match_id, cycle)
+    );
+
+    CREATE TABLE IF NOT EXISTS reward_redemptions (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      reward_id TEXT NOT NULL,
+      reward_name TEXT NOT NULL,
+      cost INTEGER NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS analytics_events (
+      id TEXT PRIMARY KEY,
+      event_name TEXT NOT NULL,
+      variant TEXT,
+      meta_json TEXT,
+      created_at TEXT NOT NULL
+    );
   `);
 
   const ensureColumn = (table: string, col: string, def: string) => {
@@ -269,6 +317,7 @@ function initSchema(db: DatabaseSync): void {
   ensureColumn('balls', 'cycle', 'INTEGER NOT NULL DEFAULT 1');
   ensureColumn('predictions', 'cycle', 'INTEGER NOT NULL DEFAULT 1');
   ensureColumn('chat_messages', 'is_pinned', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('polls', 'sponsor_name', 'TEXT');
 }
 
 function seedDefaults(db: DatabaseSync): void {

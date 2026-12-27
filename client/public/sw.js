@@ -1,4 +1,4 @@
-const CACHE_NAME = 'krikbuzz-shell-v11';
+const CACHE_NAME = 'krikbuzz-shell-v12';
 const MAX_CACHE_ENTRIES = 40;
 const SHELL_URLS = ['/', '/index.html', '/manifest.json', '/icons/icon-192.png'];
 

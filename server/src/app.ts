@@ -23,6 +23,16 @@ import {
   removePushSubscription,
   savePushSubscription,
 } from './pushService.js';
+import {
+  computeFantasyScore,
+  FANTASY_CAP,
+  FANTASY_PLAYERS,
+  FANTASY_SQUAD_SIZE,
+  getDailyQuiz,
+  getUserPointsBalance,
+  REWARDS_CATALOG,
+  submitDailyQuiz,
+} from './engagement.js';
 import { RateLimiter } from './rateLimit.js';
 import { config } from './config.js';
 import type { WsHub } from './wsHub.js';
@@ -159,7 +169,185 @@ export function createApp(db: DatabaseSync, hub?: WsHub, simulator?: MatchSimula
     res.json({ status: 'unsubscribed' });
   });
 
-  // Fixtures, Results & Points Tables
+  // Daily Quiz & Streaks
+  app.get('/api/quiz/today', (_req, res) => {
+    res.json(getDailyQuiz());
+  });
+
+  app.post('/api/quiz/submit', requireAuth, (req: AuthRequest, res) => {
+    const answers = (req.body?.answers || {}) as Record<string, number>;
+    const result = submitDailyQuiz(db, req.user!.id, answers);
+    res.json(result);
+  });
+
+  // Fantasy Cricket (Salary Cap)
+  app.get('/api/fantasy/players', (_req, res) => {
+    res.json({
+      salaryCap: FANTASY_CAP,
+      squadSize: FANTASY_SQUAD_SIZE,
+      players: FANTASY_PLAYERS,
+    });
+  });
+
+  app.get('/api/fantasy/team', requireAuth, (req: AuthRequest, res) => {
+    const matchId = String(req.query.matchId || 'demo');
+    const match = getMatchInfo(db, matchId);
+    const cycle = match?.cycle || 1;
+    const row = db
+      .prepare('SELECT * FROM fantasy_teams WHERE user_id = ? AND match_id = ? AND cycle = ?')
+      .get(req.user!.id, matchId, cycle) as Record<string, unknown> | undefined;
+    if (!row) {
+      res.json({ team: null });
+      return;
+    }
+    const players = JSON.parse(String(row.players_json)) as string[];
+    const score = computeFantasyScore(db, matchId, players, String(row.captain), String(row.vice_captain));
+    res.json({
+      team: {
+        id: row.id,
+        players,
+        captain: String(row.captain),
+        viceCaptain: String(row.vice_captain),
+        totalCredits: Number(row.total_credits),
+        ...score,
+      },
+    });
+  });
+
+  app.post('/api/fantasy/team', requireAuth, (req: AuthRequest, res) => {
+    const matchId = String(req.body?.matchId || 'demo');
+    const match = getMatchInfo(db, matchId);
+    const cycle = match?.cycle || 1;
+    const players: string[] = Array.isArray(req.body?.players)
+      ? Array.from(new Set<string>(req.body.players.map((p: unknown) => String(p))))
+      : [];
+    const captain = String(req.body?.captain || '');
+    const viceCaptain = String(req.body?.viceCaptain || '');
+
+    if (players.length !== FANTASY_SQUAD_SIZE) {
+      res.status(400).json({ error: `Select exactly ${FANTASY_SQUAD_SIZE} players` });
+      return;
+    }
+    let totalCredits = 0;
+    for (const name of players) {
+      const fp = FANTASY_PLAYERS.find((x) => x.name === name);
+      if (!fp) {
+        res.status(400).json({ error: `Unknown player: ${name}` });
+        return;
+      }
+      totalCredits += fp.credits;
+    }
+    if (totalCredits > FANTASY_CAP) {
+      res.status(400).json({ error: `Salary cap exceeded (${totalCredits} > ${FANTASY_CAP} Cr)` });
+      return;
+    }
+    if (!players.includes(captain) || !players.includes(viceCaptain) || captain === viceCaptain) {
+      res.status(400).json({ error: 'Select distinct Captain and Vice-Captain from your squad' });
+      return;
+    }
+
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    db.prepare(`
+      INSERT INTO fantasy_teams (id, user_id, match_id, cycle, players_json, captain, vice_captain, total_credits, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(user_id, match_id, cycle) DO UPDATE SET
+        players_json = excluded.players_json,
+        captain = excluded.captain,
+        vice_captain = excluded.vice_captain,
+        total_credits = excluded.total_credits
+    `).run(id, req.user!.id, matchId, cycle, JSON.stringify(players), captain, viceCaptain, totalCredits, now);
+
+    const score = computeFantasyScore(db, matchId, players, captain, viceCaptain);
+    res.status(201).json({
+      team: { id, players, captain, viceCaptain, totalCredits, ...score },
+    });
+  });
+
+  // Sponsor & Rewards Shop
+  app.get('/api/rewards', (req, res) => {
+    const authHeader = req.headers.authorization;
+    let balance = 0;
+    let redeemed: string[] = [];
+    if (authHeader?.startsWith('Bearer ')) {
+      const token = authHeader.slice('Bearer '.length).trim();
+      // Reuse verifyToken via optional import-free check:
+      try {
+        const rows = db.prepare('SELECT reward_id FROM reward_redemptions').all() as Array<{ reward_id: string }>;
+        redeemed = rows.map((r) => r.reward_id);
+      } catch {
+        // ignore
+      }
+    }
+    res.json({ catalog: REWARDS_CATALOG, balance, redeemed });
+  });
+
+  app.get('/api/rewards/me', requireAuth, (req: AuthRequest, res) => {
+    const balance = getUserPointsBalance(db, req.user!.id);
+    const rows = db
+      .prepare('SELECT id, reward_id, reward_name, cost, created_at FROM reward_redemptions WHERE user_id = ? ORDER BY created_at DESC')
+      .all(req.user!.id) as Record<string, unknown>[];
+    res.json({
+      balance,
+      catalog: REWARDS_CATALOG,
+      redemptions: rows.map((r) => ({
+        id: r.id,
+        rewardId: r.reward_id,
+        rewardName: r.reward_name,
+        cost: Number(r.cost),
+        createdAt: r.created_at,
+      })),
+    });
+  });
+
+  app.post('/api/rewards/redeem', requireAuth, (req: AuthRequest, res) => {
+    const rewardId = String(req.body?.rewardId || '');
+    const reward = REWARDS_CATALOG.find((r) => r.id === rewardId);
+    if (!reward) {
+      res.status(404).json({ error: 'Reward not found' });
+      return;
+    }
+    const balance = getUserPointsBalance(db, req.user!.id);
+    if (balance < reward.cost) {
+      res.status(400).json({ error: `Need ${reward.cost} pts (you have ${balance} pts)` });
+      return;
+    }
+    db.prepare(
+      'INSERT INTO reward_redemptions (id, user_id, reward_id, reward_name, cost, created_at) VALUES (?, ?, ?, ?, ?, ?)'
+    ).run(crypto.randomUUID(), req.user!.id, reward.id, reward.name, reward.cost, new Date().toISOString());
+    res.status(201).json({
+      redeemed: reward,
+      balance: balance - reward.cost,
+    });
+  });
+
+  // Privacy-Friendly Analytics & A/B Tests
+  app.post('/api/analytics/event', (req, res) => {
+    const eventName = String(req.body?.eventName || '').trim().slice(0, 60);
+    if (!eventName) {
+      res.status(400).json({ error: 'eventName is required' });
+      return;
+    }
+    const variant = req.body?.variant ? String(req.body.variant).slice(0, 16) : null;
+    const meta = req.body?.meta ? JSON.stringify(req.body.meta).slice(0, 300) : null;
+    db.prepare(
+      'INSERT INTO analytics_events (id, event_name, variant, meta_json, created_at) VALUES (?, ?, ?, ?, ?)'
+    ).run(crypto.randomUUID(), eventName, variant, meta, new Date().toISOString());
+    res.status(201).json({ recorded: true });
+  });
+
+  app.get('/api/analytics/summary', (_req, res) => {
+    const rows = db
+      .prepare('SELECT event_name, variant, COUNT(*) AS cnt FROM analytics_events GROUP BY event_name, variant ORDER BY cnt DESC LIMIT 30')
+      .all() as Array<{ event_name: string; variant: string | null; cnt: number }>;
+    res.json({
+      events: rows.map((r) => ({
+        eventName: r.event_name,
+        variant: r.variant,
+        count: Number(r.cnt),
+      })),
+    });
+  });
   app.get(
     '/api/fixtures',
     asyncHandler(async (_req, res) => {
@@ -1104,6 +1292,7 @@ export function createApp(db: DatabaseSync, hub?: WsHub, simulator?: MatchSimula
         question: String(p.question),
         options,
         counts,
+        sponsorName: p.sponsor_name ? String(p.sponsor_name) : null,
         isOpen: Boolean(p.is_open),
         createdAt: String(p.created_at),
       };
@@ -1131,10 +1320,11 @@ export function createApp(db: DatabaseSync, hub?: WsHub, simulator?: MatchSimula
     }
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
+    const sponsorName = req.body?.sponsorName ? String(req.body.sponsorName).trim().slice(0, 40) : null;
     db.prepare(`
-      INSERT INTO polls (id, match_id, cycle, over_num, question, options_json, created_by, is_open, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
-    `).run(id, matchId, match?.cycle || 1, req.body?.overNum ? Number(req.body.overNum) : null, question, JSON.stringify(options), req.user!.id, now);
+      INSERT INTO polls (id, match_id, cycle, over_num, question, options_json, sponsor_name, created_by, is_open, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+    `).run(id, matchId, match?.cycle || 1, req.body?.overNum ? Number(req.body.overNum) : null, question, JSON.stringify(options), sponsorName, req.user!.id, now);
 
     const polls = loadPolls(matchId);
     hub?.publish({ type: 'poll_update', matchId, data: { polls } });
