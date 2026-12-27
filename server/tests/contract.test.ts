@@ -327,4 +327,55 @@ describe('Krikbuzz Live Contract & Realtime Suite', () => {
       .send({ innings: 1, over: 2, bucket: '11+' });
     assert.equal(cycle2Pred.status, 201);
   });
+
+  it('New features: Share card SVG/OG, Next-ball predictions, Leagues, Polls, Reactions, Ask source, Admin manual ball', async () => {
+    const svgRes = await request(baseUrl).get('/api/matches/demo/share-card.svg');
+    assert.equal(svgRes.status, 200);
+    const svgText = Buffer.isBuffer(svgRes.body) ? svgRes.body.toString('utf8') : String(svgRes.text || '');
+    assert.ok(svgText.includes('<svg'));
+
+    const ogRes = await request(baseUrl).get('/share/demo');
+    assert.equal(ogRes.status, 200);
+    assert.ok(ogRes.text.includes('og:image'));
+
+    const bpRes = await request(baseUrl)
+      .post('/api/matches/demo/ball-predictions')
+      .set('Authorization', `Bearer ${fanToken}`)
+      .send({ outcome: '4' });
+    assert.equal(bpRes.status, 201);
+
+    const manualBall = await request(baseUrl)
+      .post('/api/matches/demo/balls/manual')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ runsOffBat: 4 });
+    assert.equal(manualBall.status, 201);
+
+    const askWhy = await request(baseUrl)
+      .post('/api/matches/demo/ask')
+      .send({ question: 'Why did the last over cost so much?' });
+    assert.equal(askWhy.status, 200);
+    assert.ok(typeof askWhy.body.source === 'string' && askWhy.body.source.includes('from balls'));
+    assert.ok(Array.isArray(askWhy.body.followUps));
+
+    const leagueRes = await request(baseUrl)
+      .post('/api/leagues')
+      .set('Authorization', `Bearer ${fanToken}`)
+      .send({ name: 'Friends XI' });
+    assert.equal(leagueRes.status, 201);
+    assert.ok(leagueRes.body.league.code);
+
+    const pollRes = await request(baseUrl)
+      .post('/api/matches/demo/polls')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ question: 'Who wins?', options: ['IND', 'AUS'] });
+    assert.equal(pollRes.status, 201);
+    const pollId = pollRes.body.polls[0].id;
+
+    const voteRes = await request(baseUrl)
+      .post(`/api/matches/demo/polls/${pollId}/vote`)
+      .set('Authorization', `Bearer ${fanToken}`)
+      .send({ optionIndex: 0 });
+    assert.equal(voteRes.status, 200);
+    assert.equal(voteRes.body.polls[0].counts[0], 1);
+  });
 });

@@ -5,25 +5,36 @@ import {
   LogIn,
   LogOut,
   Play,
+  Share2,
   Sparkles,
   Trophy,
+  Volume2,
+  VolumeX,
   Wifi,
   WifiOff,
 } from 'lucide-react';
 import { apiFetch } from './api.ts';
-import { AskAiPanel } from './components/AskAiPanel.tsx';
+import { AdminPanel } from './components/AdminPanel.tsx';
+import { AskAiPanel, type AskHistoryItem } from './components/AskAiPanel.tsx';
 import { AuthModal } from './components/AuthModal.tsx';
 import { ChatPanel } from './components/ChatPanel.tsx';
 import { PredictionsPanel } from './components/PredictionsPanel.tsx';
+import { PushAlertsModal } from './components/PushAlertsModal.tsx';
 import { RealLivePanel, type CategoryFilter } from './components/RealLivePanel.tsx';
 import { ScorecardPanel } from './components/ScorecardPanel.tsx';
 import { useMatchSocket } from './hooks/useMatchSocket.ts';
+import { speakCommentary, stopSpeaking } from './utils/voice.ts';
 import type {
   BallEvent,
+  BallPredictionItem,
+  BallPredictionOutcome,
   ChatMessage,
   InningsSummary,
   LeaderboardEntry,
+  LeagueItem,
   MatchInfo,
+  OverRecap,
+  PollItem,
   PredictionBucket,
   PredictionItem,
   RealLiveMatch,
@@ -31,16 +42,7 @@ import type {
   User,
 } from './types.ts';
 
-type TabId = 'feed' | 'scorecard' | 'predict' | 'ranks' | 'chat' | 'ask';
-
-const TABS: { id: TabId; label: string }[] = [
-  { id: 'feed', label: 'Live' },
-  { id: 'scorecard', label: 'Scorecard' },
-  { id: 'predict', label: 'Predict' },
-  { id: 'ranks', label: 'Ranks' },
-  { id: 'chat', label: 'Chat' },
-  { id: 'ask', label: 'Ask AI' },
-];
+type TabId = 'feed' | 'scorecard' | 'predict' | 'ranks' | 'chat' | 'ask' | 'admin';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<TabId>('feed');
@@ -61,6 +63,8 @@ export default function App() {
     }
   });
   const [summaries, setSummaries] = useState<InningsSummary[]>([]);
+  const [overRecaps, setOverRecaps] = useState<OverRecap[]>([]);
+  const [stateOfTheMatch, setStateOfTheMatch] = useState<string>('');
   const [loadingMatch, setLoadingMatch] = useState(true);
   const [matchError, setMatchError] = useState<string | null>(null);
 
@@ -76,26 +80,47 @@ export default function App() {
   });
   const [showAuth, setShowAuth] = useState(false);
 
-  // Predictions & Leaderboard
+  // Personalization
+  const [followedTeams, setFollowedTeams] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem('krikbuzz_followed_teams');
+      return raw ? (JSON.parse(raw) as string[]) : [];
+    } catch {
+      return [];
+    }
+  });
+
+  // Predictions, Ball Market, Leagues, Leaderboard
   const [predictions, setPredictions] = useState<PredictionItem[]>([]);
+  const [ballPredictions, setBallPredictions] = useState<BallPredictionItem[]>([]);
+  const [leagues, setLeagues] = useState<LeagueItem[]>([]);
+  const [selectedLeagueId, setSelectedLeagueId] = useState<string>('');
   const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([]);
   const [predStatus, setPredStatus] = useState<string | null>(null);
   const [predError, setPredError] = useState<string | null>(null);
 
-  // Chat
+  // Chat & Polls
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
+  const [polls, setPolls] = useState<PollItem[]>([]);
   const [chatText, setChatText] = useState('');
   const [chatError, setChatError] = useState<string | null>(null);
   const [sendingChat, setSendingChat] = useState(false);
 
   // Ask AI
   const [askInput, setAskInput] = useState('');
-  const [askHistory, setAskHistory] = useState<{ q: string; a: string }[]>([]);
+  const [askHistory, setAskHistory] = useState<AskHistoryItem[]>([]);
   const [asking, setAsking] = useState(false);
   const [listening, setListening] = useState(false);
 
-  // Notifications & Real-time external matches
-  const [wicketAlerts, setWicketAlerts] = useState(false);
+  // Voice Commentary & Web Push & Share
+  const [voiceOn, setVoiceOn] = useState(false);
+  const voiceOnRef = useRef(false);
+  voiceOnRef.current = voiceOn;
+  const [pushEnabled, setPushEnabled] = useState(false);
+  const [showPushModal, setShowPushModal] = useState(false);
+  const [shareCopied, setShareCopied] = useState(false);
+
+  // Real-time external matches
   const [realLiveMatches, setRealLiveMatches] = useState<RealLiveMatch[]>([]);
   const [realLiveSource, setRealLiveSource] = useState<string>('');
   const [realLiveUpdatedAt, setRealLiveUpdatedAt] = useState<string>('');
@@ -106,13 +131,30 @@ export default function App() {
   const [realCategory, setRealCategory] = useState<CategoryFilter>('all');
 
   const userPickedDemoRef = useRef(false);
+  const followedTeamsRef = useRef(followedTeams);
+  followedTeamsRef.current = followedTeams;
+
+  const tabs: { id: TabId; label: string }[] = [
+    { id: 'feed', label: 'Live' },
+    { id: 'scorecard', label: 'Scorecard' },
+    { id: 'predict', label: 'Predict' },
+    { id: 'ranks', label: 'Ranks' },
+    { id: 'chat', label: 'Chat' },
+    { id: 'ask', label: 'Ask AI' },
+    ...(user?.role === 'admin' ? [{ id: 'admin' as TabId, label: 'Admin' }] : []),
+  ];
 
   const refreshMatch = useCallback(async () => {
     try {
-      const data = await apiFetch<{ match: MatchInfo; inningsSummaries: InningsSummary[] }>(
-        '/api/matches/demo'
-      );
+      const data = await apiFetch<{
+        match: MatchInfo;
+        stateOfTheMatch?: string;
+        overRecaps?: OverRecap[];
+        inningsSummaries: InningsSummary[];
+      }>('/api/matches/demo');
       setMatch(data.match);
+      setStateOfTheMatch(data.stateOfTheMatch || '');
+      setOverRecaps(data.overRecaps || []);
       setSummaries(data.inningsSummaries || []);
       localStorage.setItem('krikbuzz_cached_match', JSON.stringify(data.match));
       setMatchError(null);
@@ -127,36 +169,49 @@ export default function App() {
 
   const refreshLeaderboard = useCallback(async () => {
     try {
+      const q = selectedLeagueId ? `?leagueId=${encodeURIComponent(selectedLeagueId)}` : '';
       const data = await apiFetch<{ leaderboard: LeaderboardEntry[] }>(
-        '/api/matches/demo/leaderboard'
+        `/api/matches/demo/leaderboard${q}`
       );
       setLeaderboard(data.leaderboard);
     } catch {
       // ignore offline
     }
-  }, []);
+  }, [selectedLeagueId]);
 
   const refreshPredictions = useCallback(async () => {
     if (!token) {
       setPredictions([]);
+      setBallPredictions([]);
+      setLeagues([]);
       return;
     }
     try {
-      const data = await apiFetch<{ predictions: PredictionItem[] }>(
-        '/api/matches/demo/predictions',
-        {},
-        token
-      );
-      setPredictions(data.predictions);
+      const [pData, bpData, lData] = await Promise.all([
+        apiFetch<{ predictions: PredictionItem[] }>('/api/matches/demo/predictions', {}, token),
+        apiFetch<{ ballPredictions: BallPredictionItem[] }>(
+          '/api/matches/demo/ball-predictions',
+          {},
+          token
+        ),
+        apiFetch<{ leagues: LeagueItem[] }>('/api/leagues', {}, token),
+      ]);
+      setPredictions(pData.predictions);
+      setBallPredictions(bpData.ballPredictions);
+      setLeagues(lData.leagues);
     } catch {
       // ignore
     }
   }, [token]);
 
-  const refreshChat = useCallback(async () => {
+  const refreshChatAndPolls = useCallback(async () => {
     try {
-      const data = await apiFetch<{ messages: ChatMessage[] }>('/api/matches/demo/chat');
-      setChatMessages(data.messages);
+      const [cData, pData] = await Promise.all([
+        apiFetch<{ messages: ChatMessage[] }>('/api/matches/demo/chat'),
+        apiFetch<{ polls: PollItem[] }>('/api/matches/demo/polls'),
+      ]);
+      setChatMessages(cData.messages);
+      setPolls(pData.polls);
     } catch {
       // ignore
     }
@@ -176,7 +231,15 @@ export default function App() {
           return merged.find((m) => m.id === prev.id) || prev;
         }
         if (!userPickedDemoRef.current && merged.length > 0) {
+          const fav = followedTeamsRef.current;
+          const followedMatch =
+            fav.length > 0
+              ? merged.find((m) =>
+                  fav.some((t) => m.title.toLowerCase().includes(t.toLowerCase()))
+                )
+              : undefined;
           return (
+            followedMatch ||
             merged.find((m) => m.isLiveNow && m.category === 'international') ||
             merged.find((m) => m.isLiveNow) ||
             merged.find((m) => m.category === 'international') ||
@@ -195,16 +258,31 @@ export default function App() {
 
   useEffect(() => {
     void refreshMatch();
-    void refreshLeaderboard();
-    void refreshChat();
+    void refreshChatAndPolls();
     void refreshRealLive();
     const liveTimer = window.setInterval(() => void refreshRealLive(), 15_000);
     return () => window.clearInterval(liveTimer);
-  }, [refreshMatch, refreshLeaderboard, refreshChat, refreshRealLive]);
+  }, [refreshMatch, refreshChatAndPolls, refreshRealLive]);
+
+  useEffect(() => {
+    void refreshLeaderboard();
+  }, [refreshLeaderboard]);
 
   useEffect(() => {
     void refreshPredictions();
   }, [refreshPredictions]);
+
+  useEffect(() => {
+    if (!token) return;
+    apiFetch<{ followedTeams: string[] }>('/api/auth/preferences', {}, token)
+      .then((res) => {
+        if (res.followedTeams?.length) {
+          setFollowedTeams(res.followedTeams);
+          localStorage.setItem('krikbuzz_followed_teams', JSON.stringify(res.followedTeams));
+        }
+      })
+      .catch(() => {});
+  }, [token]);
 
   useEffect(() => {
     if (!predStatus) return;
@@ -226,7 +304,7 @@ export default function App() {
         );
         if (!cancelled) setSelectedRealDetail(res.detail);
       } catch {
-        // ignore transient or non-cricket match without detail JSON
+        // ignore
       } finally {
         if (!cancelled) setLoadingRealDetail(false);
       }
@@ -242,7 +320,6 @@ export default function App() {
   const { wsStatus } = useMatchSocket({
     matchId: 'demo',
     initialSeq: balls.length > 0 ? balls[balls.length - 1].seq : 0,
-    wicketAlerts,
     onBall: (ball) => {
       setBalls((prev) => {
         if (prev.some((b) => b.seq === ball.seq)) return prev;
@@ -250,11 +327,16 @@ export default function App() {
         try {
           localStorage.setItem('krikbuzz_cached_balls', JSON.stringify(next));
         } catch {
-          // ignore quota
+          // ignore
         }
         return next;
       });
+      if (voiceOnRef.current) {
+        speakCommentary(ball.commentary);
+      }
       void refreshMatch();
+      void refreshPredictions();
+      void refreshLeaderboard();
     },
     onCommentary: (seq, commentary) => {
       setBalls((prev) => prev.map((b) => (b.seq === seq ? { ...b, commentary } : b)));
@@ -262,15 +344,31 @@ export default function App() {
     onChat: (chat) => {
       setChatMessages((prev) => (prev.some((m) => m.id === chat.id) ? prev : [...prev, chat].slice(-60)));
     },
+    onChatReaction: (messageId, reactions) => {
+      setChatMessages((prev) => prev.map((m) => (m.id === messageId ? { ...m, reactions } : m)));
+    },
+    onChatPin: (messageId, isPinned) => {
+      setChatMessages((prev) => prev.map((m) => (m.id === messageId ? { ...m, isPinned } : m)));
+    },
+    onChatDelete: (messageId) => {
+      setChatMessages((prev) => prev.filter((m) => m.id !== messageId));
+    },
+    onPollUpdate: (nextPolls) => {
+      setPolls(nextPolls);
+    },
     onOverScored: () => {
       void refreshLeaderboard();
       void refreshPredictions();
+    },
+    onOverRecap: (recap) => {
+      setOverRecaps((prev) => [recap, ...prev.filter((r) => r.id !== recap.id)].slice(0, 6));
     },
     onInningsSummary: (summary) => {
       setSummaries((prev) => [summary, ...prev].slice(0, 4));
     },
     onMatchReset: () => {
       setBalls([]);
+      setOverRecaps([]);
       try {
         localStorage.removeItem('krikbuzz_cached_balls');
       } catch {
@@ -294,17 +392,51 @@ export default function App() {
     setUser(null);
     localStorage.removeItem('krikbuzz_token');
     localStorage.removeItem('krikbuzz_user');
+    if (activeTab === 'admin') setActiveTab('feed');
   }
 
-  async function toggleWicketAlerts() {
-    if (!('Notification' in window)) return;
-    if (wicketAlerts) {
-      setWicketAlerts(false);
-      return;
+  function handleToggleFollowTeam(team: string) {
+    const exists = followedTeams.some((t) => t.toLowerCase() === team.toLowerCase());
+    const next = exists
+      ? followedTeams.filter((t) => t.toLowerCase() !== team.toLowerCase())
+      : [...followedTeams, team];
+    setFollowedTeams(next);
+    localStorage.setItem('krikbuzz_followed_teams', JSON.stringify(next));
+    if (token) {
+      void apiFetch('/api/auth/preferences', {
+        method: 'PUT',
+        body: JSON.stringify({ followedTeams: next, followedPlayers: [] }),
+      }, token).catch(() => {});
     }
-    const perm = await Notification.requestPermission();
-    if (perm === 'granted') {
-      setWicketAlerts(true);
+  }
+
+  function toggleVoice() {
+    if (voiceOn) {
+      stopSpeaking();
+      setVoiceOn(false);
+    } else {
+      setVoiceOn(true);
+      const latest = balls[balls.length - 1];
+      if (latest) speakCommentary(latest.commentary);
+    }
+  }
+
+  async function handleShare() {
+    const shareUrl = `${window.location.origin}/share/demo`;
+    try {
+      if (navigator.share) {
+        await navigator.share({
+          title: match?.title || 'Krikbuzz Live',
+          text: stateOfTheMatch || 'Follow the live match on Krikbuzz Live!',
+          url: shareUrl,
+        });
+      } else {
+        await navigator.clipboard.writeText(shareUrl);
+        setShareCopied(true);
+        setTimeout(() => setShareCopied(false), 2000);
+      }
+    } catch {
+      // ignore cancel
     }
   }
 
@@ -332,6 +464,22 @@ export default function App() {
     }
   }
 
+  async function handlePredictBall(outcome: BallPredictionOutcome) {
+    if (!token) {
+      setShowAuth(true);
+      return;
+    }
+    setPredError(null);
+    setPredStatus(null);
+    try {
+      await apiFetch('/api/matches/demo/ball-predictions', { method: 'POST', body: JSON.stringify({ outcome }) }, token);
+      setPredStatus(`Next ball locked: ${outcome.toUpperCase()}`);
+      void refreshPredictions();
+    } catch (err) {
+      setPredError(err instanceof Error ? err.message : 'Could not predict next ball');
+    }
+  }
+
   async function handleSendChat(e: FormEvent) {
     e.preventDefault();
     if (!token) {
@@ -343,11 +491,7 @@ export default function App() {
     setSendingChat(true);
     setChatError(null);
     try {
-      await apiFetch(
-        '/api/matches/demo/chat',
-        { method: 'POST', body: JSON.stringify({ text: trimmed }) },
-        token
-      );
+      await apiFetch('/api/matches/demo/chat', { method: 'POST', body: JSON.stringify({ text: trimmed }) }, token);
       setChatText('');
     } catch (err) {
       setChatError(err instanceof Error ? err.message : 'Failed to send message');
@@ -361,15 +505,18 @@ export default function App() {
     if (!q) return;
     setAsking(true);
     try {
-      const res = await apiFetch<{ answer: string }>('/api/matches/demo/ask', {
-        method: 'POST',
-        body: JSON.stringify({
-          question: q,
-          selectedMatchTitle: selectedRealMatch?.title,
-          selectedMatchId: selectedRealMatch?.id,
-        }),
-      });
-      setAskHistory((prev) => [{ q, a: res.answer }, ...prev]);
+      const res = await apiFetch<{ answer: string; source?: string; followUps?: string[] }>(
+        '/api/matches/demo/ask',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            question: q,
+            selectedMatchTitle: selectedRealMatch?.title,
+            selectedMatchId: selectedRealMatch?.id,
+          }),
+        }
+      );
+      setAskHistory((prev) => [{ q, a: res.answer, source: res.source, followUps: res.followUps }, ...prev]);
       setAskInput('');
     } catch (err) {
       setAskHistory((prev) => [
@@ -422,28 +569,19 @@ export default function App() {
     recognition.start();
   }
 
-  async function handleAdminSimulate() {
-    if (!token) return;
-    try {
-      await apiFetch('/api/matches/demo/simulate', { method: 'POST' }, token);
-    } catch {
-      // ignore
-    }
-  }
-
   function handleTabKeyDown(e: KeyboardEvent<HTMLButtonElement>, idx: number) {
     if (e.key === 'ArrowRight') {
-      setActiveTab(TABS[(idx + 1) % TABS.length].id);
+      setActiveTab(tabs[(idx + 1) % tabs.length].id);
     } else if (e.key === 'ArrowLeft') {
-      setActiveTab(TABS[(idx - 1 + TABS.length) % TABS.length].id);
+      setActiveTab(tabs[(idx - 1 + tabs.length) % tabs.length].id);
     }
   }
 
   const sc = match?.scorecard;
+  const eq = match?.equation;
 
   return (
     <div className="min-h-screen bg-[#090d16] text-slate-100">
-      {/* Sticky Live Scoreboard Header */}
       <header className="sticky top-0 z-30 border-b border-slate-800/80 bg-[#0d1322]/95 backdrop-blur-md">
         <div className="mx-auto max-w-3xl px-4 py-3">
           <div className="flex items-center justify-between gap-2">
@@ -456,7 +594,7 @@ export default function App() {
                   Krikbuzz Live
                 </h1>
                 <p className="flex items-center gap-1.5 text-[11px] text-slate-400">
-                  <span className="max-w-[180px] truncate sm:max-w-xs">
+                  <span className="max-w-[160px] truncate sm:max-w-xs">
                     {selectedRealMatch
                       ? selectedRealMatch.title
                       : match
@@ -476,9 +614,9 @@ export default function App() {
               </div>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1.5">
               <span
-                className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
                   wsStatus === 'live'
                     ? 'bg-emerald-500/15 text-emerald-400'
                     : wsStatus === 'offline'
@@ -486,43 +624,58 @@ export default function App() {
                     : 'bg-amber-500/15 text-amber-300'
                 }`}
               >
-                {wsStatus === 'offline' ? (
-                  <WifiOff className="h-3 w-3" />
-                ) : (
-                  <Wifi className="h-3 w-3" />
-                )}
-                {wsStatus === 'live'
-                  ? 'LIVE'
-                  : wsStatus === 'offline'
-                  ? 'OFFLINE'
-                  : 'SYNCING'}
+                {wsStatus === 'offline' ? <WifiOff className="h-3 w-3" /> : <Wifi className="h-3 w-3" />}
+                <span className="hidden sm:inline">
+                  {wsStatus === 'live' ? 'LIVE' : wsStatus === 'offline' ? 'OFFLINE' : 'SYNCING'}
+                </span>
               </span>
 
               <button
                 type="button"
-                onClick={toggleWicketAlerts}
-                aria-label={
-                  wicketAlerts ? 'Disable wicket notifications' : 'Enable wicket notifications'
-                }
-                title="Wicket Push Alerts"
+                onClick={toggleVoice}
+                aria-label={voiceOn ? 'Stop voice commentary' : 'Listen to voice commentary'}
+                title="Listen to ball commentary"
                 className={`rounded-lg border p-1.5 transition ${
-                  wicketAlerts
+                  voiceOn
                     ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-400'
                     : 'border-slate-700 text-slate-400 hover:text-white'
                 }`}
               >
-                {wicketAlerts ? <Bell className="h-4 w-4" /> : <BellOff className="h-4 w-4" />}
+                {voiceOn ? <Volume2 className="h-4 w-4" /> : <VolumeX className="h-4 w-4" />}
               </button>
 
-              {user?.role === 'admin' && (
+              <button
+                type="button"
+                onClick={() => setShowPushModal(true)}
+                aria-label="Configure push alerts"
+                title="Match Push Alerts"
+                className={`rounded-lg border p-1.5 transition ${
+                  pushEnabled
+                    ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-400'
+                    : 'border-slate-700 text-slate-400 hover:text-white'
+                }`}
+              >
+                {pushEnabled ? <Bell className="h-4 w-4" /> : <BellOff className="h-4 w-4" />}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleShare()}
+                aria-label="Share match score card"
+                title={shareCopied ? 'Link copied!' : 'Share score card'}
+                className="rounded-lg border border-slate-700 p-1.5 text-slate-400 transition hover:border-emerald-500 hover:text-white"
+              >
+                <Share2 className="h-4 w-4" />
+              </button>
+
+              {user?.role === 'admin' && token && (
                 <button
                   type="button"
-                  onClick={handleAdminSimulate}
+                  onClick={() => void apiFetch('/api/matches/demo/simulate', { method: 'POST' }, token)}
                   title="Admin: Simulate next ball"
-                  className="inline-flex items-center gap-1 rounded-lg bg-amber-500/20 px-2.5 py-1.5 text-xs font-semibold text-amber-300 hover:bg-amber-500/30"
+                  className="inline-flex items-center gap-1 rounded-lg bg-amber-500/20 px-2 py-1.5 text-xs font-semibold text-amber-300 hover:bg-amber-500/30"
                 >
                   <Play className="h-3.5 w-3.5" />
-                  <span className="hidden sm:inline">Ball</span>
                 </button>
               )}
 
@@ -531,16 +684,16 @@ export default function App() {
                   type="button"
                   onClick={handleLogout}
                   aria-label="Log out"
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:border-slate-500"
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-2 py-1.5 text-xs font-medium text-slate-200 hover:border-slate-500"
                 >
-                  <span className="max-w-[80px] truncate">{user.name}</span>
+                  <span className="max-w-[70px] truncate">{user.name}</span>
                   <LogOut className="h-3.5 w-3.5 text-slate-400" />
                 </button>
               ) : (
                 <button
                   type="button"
                   onClick={() => setShowAuth(true)}
-                  className="inline-flex items-center gap-1 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
+                  className="inline-flex items-center gap-1 rounded-lg bg-emerald-500 px-2.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
                 >
                   <LogIn className="h-3.5 w-3.5" />
                   Sign In
@@ -548,6 +701,12 @@ export default function App() {
               )}
             </div>
           </div>
+
+          {shareCopied && (
+            <div className="mt-1.5 text-right text-[11px] font-medium text-emerald-400">
+              Share link copied to clipboard!
+            </div>
+          )}
 
           {/* Score Strip */}
           {selectedRealMatch ? (
@@ -621,6 +780,11 @@ export default function App() {
                     <span>
                       RR <strong className="text-white">{sc.runRate}</strong>
                     </span>
+                    {eq?.requiredRunRate && (
+                      <span>
+                        RRR <strong className="text-amber-300">{eq.requiredRunRate}</strong>
+                      </span>
+                    )}
                     {match?.targetRuns && (
                       <span className="rounded-md bg-amber-500/15 px-2 py-0.5 font-semibold text-amber-300">
                         Target {match.targetRuns}
@@ -629,12 +793,29 @@ export default function App() {
                   </div>
                 </div>
 
+                {eq && (
+                  <div className="mt-2 space-y-1">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="font-semibold text-emerald-400">
+                        {match.teamA} {eq.winProbA}%
+                      </span>
+                      <span className="font-medium text-slate-300">{eq.equation}</span>
+                      <span className="font-semibold text-sky-400">
+                        {eq.winProbB}% {match.teamB}
+                      </span>
+                    </div>
+                    <div className="flex h-1.5 overflow-hidden rounded-full bg-slate-800">
+                      <div className="bg-emerald-500 transition-all" style={{ width: `${eq.winProbA}%` }} />
+                      <div className="bg-sky-500 transition-all" style={{ width: `${eq.winProbB}%` }} />
+                    </div>
+                  </div>
+                )}
+
                 <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
                   <div className="truncate">
                     {sc.striker && (
                       <span>
-                        <strong className="text-slate-200">{sc.striker}*</strong> &amp;{' '}
-                        {sc.nonStriker}
+                        <strong className="text-slate-200">{sc.striker}*</strong> &amp; {sc.nonStriker}
                       </span>
                     )}
                     {sc.currentBowler && (
@@ -670,7 +851,7 @@ export default function App() {
             aria-label="Match centre sections"
             className="mt-3 flex gap-1 overflow-x-auto pb-0.5"
           >
-            {TABS.map((t, idx) => (
+            {tabs.map((t, idx) => (
               <button
                 key={t.id}
                 id={`tab-${t.id}`}
@@ -692,7 +873,6 @@ export default function App() {
         </div>
       </header>
 
-      {/* Main Content */}
       <main className="mx-auto max-w-3xl px-4 py-4 pb-12">
         <RealLivePanel
           matches={realLiveMatches}
@@ -701,6 +881,8 @@ export default function App() {
           loading={loadingRealLive}
           category={realCategory}
           selectedMatch={selectedRealMatch}
+          followedTeams={followedTeams}
+          onToggleFollowTeam={handleToggleFollowTeam}
           onCategoryChange={setRealCategory}
           onSelectMatch={(rm) => {
             if (!rm) {
@@ -738,12 +920,7 @@ export default function App() {
         ) : (
           <>
             {activeTab === 'feed' && (
-              <section
-                id="panel-feed"
-                role="tabpanel"
-                aria-labelledby="tab-feed"
-                className="space-y-3"
-              >
+              <section id="panel-feed" role="tabpanel" aria-labelledby="tab-feed" className="space-y-3">
                 {selectedRealMatch ? (
                   <>
                     <div className="rounded-2xl border border-emerald-500/30 bg-slate-900/70 p-4">
@@ -780,9 +957,7 @@ export default function App() {
                             className="flex items-start gap-3 rounded-2xl border border-slate-800/80 bg-slate-900/60 p-3.5"
                           >
                             <div className="flex flex-col items-center gap-1">
-                              <span className="text-[11px] font-semibold text-slate-400">
-                                {rb.over}
-                              </span>
+                              <span className="text-[11px] font-semibold text-slate-400">{rb.over}</span>
                               <span className="inline-flex min-w-[34px] items-center justify-center rounded-lg bg-slate-800 px-1.5 py-0.5 text-[10px] font-bold text-emerald-300">
                                 {rb.event || '•'}
                               </span>
@@ -790,9 +965,7 @@ export default function App() {
                             <div className="min-w-0 flex-1">
                               <p className="text-xs font-semibold text-white">{rb.players}</p>
                               {rb.text && (
-                                <p className="mt-1 text-xs leading-relaxed text-slate-300">
-                                  {rb.text}
-                                </p>
+                                <p className="mt-1 text-xs leading-relaxed text-slate-300">{rb.text}</p>
                               )}
                             </div>
                           </article>
@@ -807,6 +980,25 @@ export default function App() {
                   </>
                 ) : (
                   <>
+                    {/* State of the Match Late-Joiner Recap */}
+                    {stateOfTheMatch && (
+                      <div className="rounded-2xl border border-sky-500/30 bg-sky-950/20 p-3.5 text-xs text-sky-100">
+                        <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-sky-400">
+                          State of the Match
+                        </div>
+                        <p>{stateOfTheMatch}</p>
+                      </div>
+                    )}
+
+                    {overRecaps.length > 0 && (
+                      <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-3.5 text-xs">
+                        <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-emerald-400">
+                          Latest Over Recap
+                        </div>
+                        <p className="text-slate-200">{overRecaps[0].summary}</p>
+                      </div>
+                    )}
+
                     {summaries.length > 0 && (
                       <div className="rounded-2xl border border-emerald-500/30 bg-emerald-950/20 p-4">
                         <div className="mb-2 flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-emerald-400">
@@ -858,9 +1050,7 @@ export default function App() {
                               </span>
                             </div>
                             <div className="min-w-0 flex-1">
-                              <p className="text-sm leading-relaxed text-slate-100">
-                                {b.commentary}
-                              </p>
+                              <p className="text-sm leading-relaxed text-slate-100">{b.commentary}</p>
                               <p className="mt-1 text-[11px] text-slate-500">
                                 Seq #{b.seq} · {b.totalRuns}/{b.totalWickets} ({b.oversDisplay} ov)
                               </p>
@@ -884,9 +1074,7 @@ export default function App() {
                           {selectedRealDetail?.description || selectedRealMatch.title}
                         </h3>
                         {selectedRealDetail?.status && (
-                          <p className="mt-0.5 text-xs text-emerald-300">
-                            {selectedRealDetail.status}
-                          </p>
+                          <p className="mt-0.5 text-xs text-emerald-300">{selectedRealDetail.status}</p>
                         )}
                       </div>
                       <a
@@ -970,15 +1158,11 @@ export default function App() {
                                   <tr key={bw.name} className="text-slate-200">
                                     <td className="py-1.5 pr-2 font-medium">{bw.name}</td>
                                     <td className="py-1.5 px-2 text-right text-slate-400">{bw.overs}</td>
-                                    <td className="py-1.5 px-2 text-right text-slate-400">
-                                      {bw.runsConceded}
-                                    </td>
+                                    <td className="py-1.5 px-2 text-right text-slate-400">{bw.runsConceded}</td>
                                     <td className="py-1.5 px-2 text-right font-semibold text-emerald-400">
                                       {bw.wickets}
                                     </td>
-                                    <td className="py-1.5 pl-2 text-right text-slate-400">
-                                      {bw.economy}
-                                    </td>
+                                    <td className="py-1.5 pl-2 text-right text-slate-400">{bw.economy}</td>
                                   </tr>
                                 ))}
                               </tbody>
@@ -1004,6 +1188,8 @@ export default function App() {
                   match={match}
                   user={user}
                   predictions={predictions}
+                  ballPredictions={ballPredictions}
+                  leagues={leagues}
                   predStatus={predStatus}
                   predError={predError}
                   hasSelectedRealMatch={Boolean(selectedRealMatch)}
@@ -1012,6 +1198,25 @@ export default function App() {
                     setSelectedRealMatch(null);
                   }}
                   onPredict={(over, bucket) => void handlePredict(over, bucket)}
+                  onPredictBall={(outcome) => void handlePredictBall(outcome)}
+                  onCreateLeague={(name) => {
+                    if (!token) return;
+                    void apiFetch('/api/leagues', { method: 'POST', body: JSON.stringify({ name }) }, token)
+                      .then(() => {
+                        setPredStatus(`Created league "${name}"`);
+                        void refreshPredictions();
+                      })
+                      .catch((e) => setPredError(e instanceof Error ? e.message : 'Failed'));
+                  }}
+                  onJoinLeague={(code) => {
+                    if (!token) return;
+                    void apiFetch('/api/leagues/join', { method: 'POST', body: JSON.stringify({ code }) }, token)
+                      .then(() => {
+                        setPredStatus(`Joined league ${code}!`);
+                        void refreshPredictions();
+                      })
+                      .catch((e) => setPredError(e instanceof Error ? e.message : 'Failed'));
+                  }}
                 />
               </section>
             )}
@@ -1023,13 +1228,29 @@ export default function App() {
                 aria-labelledby="tab-ranks"
                 className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4"
               >
-                <div className="mb-3 flex items-center gap-2">
-                  <Trophy className="h-4 w-4 text-amber-400" />
-                  <h2 className="text-sm font-bold text-white">Live Fan Leaderboard</h2>
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Trophy className="h-4 w-4 text-amber-400" />
+                    <h2 className="text-sm font-bold text-white">Live Fan Leaderboard (vs KrikBot)</h2>
+                  </div>
+                  {leagues.length > 0 && (
+                    <select
+                      value={selectedLeagueId}
+                      onChange={(e) => setSelectedLeagueId(e.target.value)}
+                      className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-white"
+                    >
+                      <option value="">Global</option>
+                      {leagues.map((l) => (
+                        <option key={l.id} value={l.id}>
+                          {l.name}
+                        </option>
+                      ))}
+                    </select>
+                  )}
                 </div>
                 {leaderboard.length === 0 ? (
                   <p className="text-xs text-slate-400">
-                    No predictions scored yet. Be the first to predict an over!
+                    No predictions scored yet. Predict the next ball or over to beat KrikBot!
                   </p>
                 ) : (
                   <div className="space-y-2">
@@ -1043,15 +1264,23 @@ export default function App() {
                             {entry.rank}
                           </span>
                           <div>
-                            <div className="font-semibold text-white">{entry.name}</div>
+                            <div className="flex flex-wrap items-center gap-1.5 font-semibold text-white">
+                              <span>{entry.name}</span>
+                              {entry.badges?.map((b) => (
+                                <span
+                                  key={b}
+                                  className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300"
+                                >
+                                  {b}
+                                </span>
+                              ))}
+                            </div>
                             <div className="text-[11px] text-slate-400">
                               {entry.predictionsCount} predictions · {entry.exactHits} exact
                             </div>
                           </div>
                         </div>
-                        <span className="text-sm font-bold text-emerald-400">
-                          {entry.points} pts
-                        </span>
+                        <span className="text-sm font-bold text-emerald-400">{entry.points} pts</span>
                       </div>
                     ))}
                   </div>
@@ -1063,12 +1292,55 @@ export default function App() {
               <section id="panel-chat" role="tabpanel" aria-labelledby="tab-chat">
                 <ChatPanel
                   messages={chatMessages}
+                  polls={polls}
                   chatText={chatText}
                   chatError={chatError}
                   sending={sendingChat}
                   user={user}
                   onTextChange={setChatText}
                   onSubmit={(e) => void handleSendChat(e)}
+                  onReact={(msgId, emoji) => {
+                    if (!token) {
+                      setShowAuth(true);
+                      return;
+                    }
+                    void apiFetch(`/api/matches/demo/chat/${msgId}/react`, {
+                      method: 'POST',
+                      body: JSON.stringify({ emoji }),
+                    }, token).catch(() => {});
+                  }}
+                  onReport={(msgId) => {
+                    if (!token) return;
+                    void apiFetch(`/api/matches/demo/chat/${msgId}/report`, {
+                      method: 'POST',
+                      body: JSON.stringify({ reason: 'User report' }),
+                    }, token).catch(() => {});
+                  }}
+                  onPin={(msgId) => {
+                    if (!token) return;
+                    void apiFetch(`/api/matches/demo/chat/${msgId}/pin`, { method: 'POST' }, token).catch(() => {});
+                  }}
+                  onDelete={(msgId) => {
+                    if (!token) return;
+                    void apiFetch(`/api/matches/demo/chat/${msgId}`, { method: 'DELETE' }, token).catch(() => {});
+                  }}
+                  onMuteUser={(userId) => {
+                    if (!token) return;
+                    void apiFetch(`/api/admin/users/${userId}/mute`, {
+                      method: 'POST',
+                      body: JSON.stringify({ minutes: 10 }),
+                    }, token).catch(() => {});
+                  }}
+                  onVotePoll={(pollId, optionIndex) => {
+                    if (!token) {
+                      setShowAuth(true);
+                      return;
+                    }
+                    void apiFetch(`/api/matches/demo/polls/${pollId}/vote`, {
+                      method: 'POST',
+                      body: JSON.stringify({ optionIndex }),
+                    }, token).catch(() => {});
+                  }}
                 />
               </section>
             )}
@@ -1086,12 +1358,30 @@ export default function App() {
                 />
               </section>
             )}
+
+            {activeTab === 'admin' && user?.role === 'admin' && token && (
+              <section id="panel-admin" role="tabpanel" aria-labelledby="tab-admin">
+                <AdminPanel
+                  token={token}
+                  matchId="demo"
+                  slowModeSec={match?.slowModeSec || 0}
+                  onRefresh={() => void refreshMatch()}
+                />
+              </section>
+            )}
           </>
         )}
       </main>
 
       {showAuth && (
         <AuthModal onClose={() => setShowAuth(false)} onSuccess={handleAuthSuccess} />
+      )}
+      {showPushModal && (
+        <PushAlertsModal
+          onClose={() => setShowPushModal(false)}
+          onSubscribed={() => setPushEnabled(true)}
+          followedTeams={followedTeams}
+        />
       )}
     </div>
   );

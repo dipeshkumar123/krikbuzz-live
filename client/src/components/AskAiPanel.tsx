@@ -1,8 +1,15 @@
 import { Activity, Bot, Mic, MicOff } from 'lucide-react';
 
+export interface AskHistoryItem {
+  q: string;
+  a: string;
+  source?: string;
+  followUps?: string[];
+}
+
 interface AskAiPanelProps {
   askInput: string;
-  askHistory: { q: string; a: string }[];
+  askHistory: AskHistoryItem[];
   asking: boolean;
   listening: boolean;
   onInputChange: (val: string) => void;
@@ -34,7 +41,7 @@ export function AskAiPanel({
           'Who is the top scorer?',
           'Who is the best bowler?',
           'What is the current run rate?',
-          'How many sixes have been hit?',
+          'Why did the last over cost so much?',
         ].map((q) => (
           <button
             key={q}
@@ -59,7 +66,7 @@ export function AskAiPanel({
           maxLength={300}
           value={askInput}
           onChange={(e) => onInputChange(e.target.value)}
-          placeholder="Ask about scores, batters, bowlers, run rate..."
+          placeholder="Ask about scores, batters, bowlers, why an over cost runs..."
           className="flex-1 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white focus:border-emerald-500 focus:outline-none"
         />
         <button
@@ -90,6 +97,23 @@ export function AskAiPanel({
           <div key={i} className="rounded-xl border border-slate-800 bg-slate-950/70 p-3 text-xs">
             <div className="font-semibold text-emerald-400">Q: {item.q}</div>
             <div className="mt-1 whitespace-pre-line leading-relaxed text-slate-200">{item.a}</div>
+            {item.source && (
+              <div className="mt-1.5 text-[10px] text-slate-500">Source: {item.source}</div>
+            )}
+            {item.followUps && item.followUps.length > 0 && (
+              <div className="mt-2 flex flex-wrap gap-1">
+                {item.followUps.map((f) => (
+                  <button
+                    key={f}
+                    type="button"
+                    onClick={() => onAsk(f)}
+                    className="rounded-full border border-slate-800 bg-slate-900 px-2 py-0.5 text-[10px] text-slate-300 hover:border-emerald-500 hover:text-white"
+                  >
+                    {f}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         ))}
       </div>

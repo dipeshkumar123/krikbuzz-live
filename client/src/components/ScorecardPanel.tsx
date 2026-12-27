@@ -1,4 +1,5 @@
 import type { InningsScore } from '../types.ts';
+import { MatchCharts } from './MatchCharts.tsx';
 
 interface ScorecardPanelProps {
   scorecard: InningsScore;
@@ -91,6 +92,7 @@ export function ScorecardPanel({ scorecard, firstInnings }: ScorecardPanelProps)
 
   return (
     <div className="space-y-4">
+      <MatchCharts scorecard={scorecard} firstInnings={firstInnings} />
       {renderInnings(scorecard, `Innings ${scorecard.innings}`)}
       {firstInnings && renderInnings(firstInnings, '1st Innings')}
     </div>

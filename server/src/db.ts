@@ -43,6 +43,7 @@ function initSchema(db: DatabaseSync): void {
       password_hash TEXT NOT NULL,
       name TEXT NOT NULL,
       role TEXT NOT NULL CHECK(role IN ('fan', 'admin')),
+      muted_until TEXT,
       created_at TEXT NOT NULL
     );
 
@@ -58,6 +59,7 @@ function initSchema(db: DatabaseSync): void {
       cycle INTEGER NOT NULL DEFAULT 1,
       last_seq INTEGER NOT NULL DEFAULT 0,
       last_reset_seq INTEGER NOT NULL DEFAULT 0,
+      slow_mode_sec INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL
     );
 
@@ -106,6 +108,18 @@ function initSchema(db: DatabaseSync): void {
 
     CREATE INDEX IF NOT EXISTS idx_predictions_match_over ON predictions(match_id, cycle, innings, over_num);
 
+    CREATE TABLE IF NOT EXISTS ball_predictions (
+      id TEXT PRIMARY KEY,
+      match_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      cycle INTEGER NOT NULL DEFAULT 1,
+      target_seq INTEGER NOT NULL,
+      outcome TEXT NOT NULL CHECK(outcome IN ('dot', '1', '2', '4', '6', 'wicket')),
+      points_awarded INTEGER,
+      created_at TEXT NOT NULL,
+      UNIQUE(match_id, user_id, target_seq)
+    );
+
     CREATE TABLE IF NOT EXISTS chat_messages (
       id TEXT PRIMARY KEY,
       match_id TEXT NOT NULL,
@@ -113,10 +127,60 @@ function initSchema(db: DatabaseSync): void {
       user_name TEXT NOT NULL,
       user_role TEXT NOT NULL,
       text TEXT NOT NULL,
+      is_pinned INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL
     );
 
     CREATE INDEX IF NOT EXISTS idx_chat_match_created ON chat_messages(match_id, created_at);
+
+    CREATE TABLE IF NOT EXISTS chat_reactions (
+      message_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      emoji TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (message_id, user_id, emoji)
+    );
+
+    CREATE TABLE IF NOT EXISTS chat_reports (
+      id TEXT PRIMARY KEY,
+      message_id TEXT NOT NULL,
+      reporter_id TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS polls (
+      id TEXT PRIMARY KEY,
+      match_id TEXT NOT NULL,
+      cycle INTEGER NOT NULL DEFAULT 1,
+      over_num INTEGER,
+      question TEXT NOT NULL,
+      options_json TEXT NOT NULL,
+      created_by TEXT NOT NULL,
+      is_open INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS poll_votes (
+      poll_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      option_index INTEGER NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (poll_id, user_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS over_recaps (
+      id TEXT PRIMARY KEY,
+      match_id TEXT NOT NULL,
+      cycle INTEGER NOT NULL DEFAULT 1,
+      innings INTEGER NOT NULL,
+      over_num INTEGER NOT NULL,
+      runs INTEGER NOT NULL,
+      wickets INTEGER NOT NULL,
+      summary TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      UNIQUE(match_id, cycle, innings, over_num)
+    );
 
     CREATE TABLE IF NOT EXISTS innings_summaries (
       id TEXT PRIMARY KEY,
@@ -130,33 +194,85 @@ function initSchema(db: DatabaseSync): void {
       highlights_json TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS push_subscriptions (
+      id TEXT PRIMARY KEY,
+      endpoint TEXT UNIQUE NOT NULL,
+      p256dh TEXT NOT NULL,
+      auth TEXT NOT NULL,
+      user_id TEXT,
+      wickets INTEGER NOT NULL DEFAULT 1,
+      boundaries INTEGER NOT NULL DEFAULT 0,
+      innings_end INTEGER NOT NULL DEFAULT 1,
+      match_start INTEGER NOT NULL DEFAULT 0,
+      followed_team TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS user_preferences (
+      user_id TEXT PRIMARY KEY,
+      followed_teams_json TEXT NOT NULL DEFAULT '[]',
+      followed_players_json TEXT NOT NULL DEFAULT '[]',
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS leagues (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      code TEXT UNIQUE NOT NULL,
+      owner_id TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS league_members (
+      league_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      joined_at TEXT NOT NULL,
+      PRIMARY KEY (league_id, user_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS app_settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
   `);
 
-  // Safe migrations for existing persisted DBs
   const ensureColumn = (table: string, col: string, def: string) => {
     const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
     if (!cols.some((c) => c.name === col)) {
       db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${def};`);
     }
   };
+  ensureColumn('users', 'muted_until', 'TEXT');
   ensureColumn('matches', 'last_reset_seq', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('matches', 'slow_mode_sec', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn('balls', 'cycle', 'INTEGER NOT NULL DEFAULT 1');
   ensureColumn('predictions', 'cycle', 'INTEGER NOT NULL DEFAULT 1');
+  ensureColumn('chat_messages', 'is_pinned', 'INTEGER NOT NULL DEFAULT 0');
 }
 
 function seedDefaults(db: DatabaseSync): void {
   const now = new Date().toISOString();
 
-  // Seed demo match
   const demoMatch = db.prepare('SELECT id FROM matches WHERE id = ?').get('demo');
   if (!demoMatch) {
     db.prepare(`
-      INSERT INTO matches (id, title, team_a, team_b, status, current_innings, max_overs, cycle, last_seq, last_reset_seq, created_at)
-      VALUES (?, ?, ?, ?, 'live', 1, 5, 1, 0, 0, ?)
+      INSERT INTO matches (id, title, team_a, team_b, status, current_innings, max_overs, cycle, last_seq, last_reset_seq, slow_mode_sec, created_at)
+      VALUES (?, ?, ?, ?, 'live', 1, 5, 1, 0, 0, 0, ?)
     `).run('demo', 'IND vs AUS · T5 Live Clash', 'IND', 'AUS', now);
   }
 
-  // Only seed default demo credentials when explicitly enabled (disabled in production by default)
+  // Seed KrikBot opponent for Beat-the-Bot predictions leaderboard
+  const botId = 'krikbot-ai';
+  const existingBot = db.prepare('SELECT id FROM users WHERE id = ?').get(botId);
+  if (!existingBot) {
+    const botHash = bcrypt.hashSync(crypto.randomBytes(16).toString('hex'), 6);
+    db.prepare(`
+      INSERT INTO users (id, email, password_hash, name, role, created_at)
+      VALUES (?, ?, ?, ?, 'fan', ?)
+    `).run(botId, 'bot@krikbuzz.internal', botHash, 'KrikBot AI', now);
+  }
+
   if (!config.seedDemoUsers) {
     return;
   }

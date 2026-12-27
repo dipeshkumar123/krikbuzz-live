@@ -1,14 +1,18 @@
 import { useEffect, useRef, useState } from 'react';
-import type { BallEvent, ChatMessage, InningsSummary } from '../types.ts';
+import type { BallEvent, ChatMessage, ChatReaction, InningsSummary, OverRecap, PollItem } from '../types.ts';
 
 interface UseMatchSocketOptions {
   matchId: string;
   initialSeq: number;
-  wicketAlerts: boolean;
   onBall: (ball: BallEvent) => void;
   onCommentary: (seq: number, commentary: string) => void;
   onChat: (chat: ChatMessage) => void;
+  onChatReaction: (messageId: string, reactions: ChatReaction[]) => void;
+  onChatPin: (messageId: string, isPinned: boolean) => void;
+  onChatDelete: (messageId: string) => void;
+  onPollUpdate: (polls: PollItem[]) => void;
   onOverScored: () => void;
+  onOverRecap: (recap: OverRecap) => void;
   onInningsSummary: (summary: InningsSummary) => void;
   onMatchReset: () => void;
 }
@@ -64,22 +68,22 @@ export function useMatchSocket(opts: UseMatchSocketOptions) {
               lastSeqRef.current = ball.seq;
             }
             optsRef.current.onBall(ball);
-            if (
-              ball.isWicket &&
-              optsRef.current.wicketAlerts &&
-              'Notification' in window &&
-              Notification.permission === 'granted'
-            ) {
-              new Notification('WICKET! Krikbuzz Live', {
-                body: `${ball.dismissedPlayer || ball.batsman} (${ball.wicketType}) b ${ball.bowler} — ${ball.totalRuns}/${ball.totalWickets}`,
-              });
-            }
           } else if (msg.type === 'commentary') {
             optsRef.current.onCommentary(msg.seq, msg.commentary);
           } else if (msg.type === 'chat') {
             optsRef.current.onChat(msg.data as ChatMessage);
+          } else if (msg.type === 'chat_reaction') {
+            optsRef.current.onChatReaction(msg.data.messageId, msg.data.reactions);
+          } else if (msg.type === 'chat_pin') {
+            optsRef.current.onChatPin(msg.data.messageId, msg.data.isPinned);
+          } else if (msg.type === 'chat_delete') {
+            optsRef.current.onChatDelete(msg.data.messageId);
+          } else if (msg.type === 'poll_update') {
+            optsRef.current.onPollUpdate(msg.data.polls);
           } else if (msg.type === 'over_scored') {
             optsRef.current.onOverScored();
+          } else if (msg.type === 'over_recap') {
+            optsRef.current.onOverRecap(msg.data as OverRecap);
           } else if (msg.type === 'innings_summary') {
             optsRef.current.onInningsSummary(msg.data as InningsSummary);
           } else if (msg.type === 'match_reset') {

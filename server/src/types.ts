@@ -1,4 +1,5 @@
 export type PredictionBucket = '0-5' | '6-10' | '11+';
+export type BallPredictionOutcome = 'dot' | '1' | '2' | '4' | '6' | 'wicket';
 
 export interface BallRecord {
   id?: number;
@@ -47,6 +48,27 @@ export interface BowlerStat {
   economy: string;
 }
 
+export interface OverSummary {
+  over: number;
+  runs: number;
+  wickets: number;
+  cumulativeRuns: number;
+}
+
+export interface PartnershipStat {
+  wicketNumber: number;
+  batters: string;
+  runs: number;
+  balls: number;
+}
+
+export interface FallOfWicket {
+  wicket: number;
+  runs: number;
+  over: string;
+  player: string;
+}
+
 export interface InningsScore {
   innings: number;
   battingTeam: string;
@@ -63,6 +85,16 @@ export interface InningsScore {
   striker: string | null;
   nonStriker: string | null;
   currentBowler: string | null;
+  overBreakdown: OverSummary[];
+  partnerships: PartnershipStat[];
+  fallOfWickets: FallOfWicket[];
+}
+
+export interface MatchEquation {
+  winProbA: number;
+  winProbB: number;
+  equation: string;
+  requiredRunRate: string | null;
 }
 
 export interface MatchInfo {
@@ -76,6 +108,8 @@ export interface MatchInfo {
   targetRuns: number | null;
   cycle: number;
   latestSeq: number;
+  slowModeSec: number;
+  equation: MatchEquation;
   scorecard: InningsScore;
   firstInnings?: InningsScore;
 }

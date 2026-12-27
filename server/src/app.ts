@@ -11,20 +11,27 @@ import {
   signupUser,
   type AuthRequest,
 } from './auth.js';
-import { getBallsSince, getMatchInfo } from './matchEngine.js';
+import { getBallsSince, getMatchInfo, invalidateMatchCache } from './matchEngine.js';
 import { answerMatchQuestion, moderateChatText } from './aiService.js';
 import {
   fetchOtherSportsMatches,
   fetchRealLiveMatches,
   fetchRealMatchDetail,
 } from './liveFeed.js';
+import {
+  ensureVapidKeys,
+  removePushSubscription,
+  savePushSubscription,
+} from './pushService.js';
 import { RateLimiter } from './rateLimit.js';
 import { config } from './config.js';
 import type { WsHub } from './wsHub.js';
 import type { MatchSimulator } from './simulator.js';
-import type { PredictionBucket } from './types.js';
+import type { BallPredictionOutcome, PredictionBucket } from './types.js';
 
 const VALID_BUCKETS = new Set<PredictionBucket>(['0-5', '6-10', '11+']);
+const VALID_BALL_OUTCOMES = new Set<BallPredictionOutcome>(['dot', '1', '2', '4', '6', 'wicket']);
+const VALID_EMOJIS = new Set(['🔥', '👏', '🏏', '😮', '💔', '🎉']);
 
 function asyncHandler(
   fn: (req: AuthRequest, res: Response, next: NextFunction) => Promise<void>
@@ -34,11 +41,18 @@ function asyncHandler(
   };
 }
 
+function escapeXml(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
 export function createApp(db: DatabaseSync, hub?: WsHub, simulator?: MatchSimulator) {
   const app = express();
   app.set('trust proxy', 1);
 
-  // Security headers
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Frame-Options', 'DENY');
@@ -47,7 +61,6 @@ export function createApp(db: DatabaseSync, hub?: WsHub, simulator?: MatchSimula
     next();
   });
 
-  // Restricted CORS
   app.use(
     cors({
       origin: (origin, callback) => {
@@ -55,10 +68,7 @@ export function createApp(db: DatabaseSync, hub?: WsHub, simulator?: MatchSimula
         if (config.corsOrigins.length > 0) {
           return callback(null, config.corsOrigins.includes(origin));
         }
-        if (
-          origin.startsWith('http://localhost:') ||
-          origin.startsWith('http://127.0.0.1:')
-        ) {
+        if (origin.startsWith('http://localhost:') || origin.startsWith('http://127.0.0.1:')) {
           return callback(null, true);
         }
         return callback(null, false);
@@ -75,7 +85,6 @@ export function createApp(db: DatabaseSync, hub?: WsHub, simulator?: MatchSimula
     errorsTotal: 0,
   };
 
-  // Request logging + basic metrics
   app.use((req, res, next) => {
     metrics.requestsTotal += 1;
     const start = Date.now();
@@ -89,7 +98,7 @@ export function createApp(db: DatabaseSync, hub?: WsHub, simulator?: MatchSimula
     next();
   });
 
-  // Health (verifies DB connectivity while keeping exact { status: "ok" } contract)
+  // Health & Metrics
   app.get('/api/health', (_req, res) => {
     try {
       db.prepare('SELECT 1').get();
@@ -119,7 +128,38 @@ export function createApp(db: DatabaseSync, hub?: WsHub, simulator?: MatchSimula
     });
   });
 
-  // Real-time live cricket + world sports scores
+  // Web Push endpoints
+  app.get('/api/push/vapid-key', (_req, res) => {
+    const publicKey = ensureVapidKeys(db);
+    res.json({ publicKey });
+  });
+
+  app.post('/api/push/subscribe', (req, res) => {
+    const { subscription, preferences } = req.body || {};
+    if (!subscription?.endpoint || !subscription?.keys?.p256dh || !subscription?.keys?.auth) {
+      res.status(400).json({ error: 'Valid Web Push subscription object is required' });
+      return;
+    }
+    savePushSubscription(db, {
+      endpoint: String(subscription.endpoint),
+      p256dh: String(subscription.keys.p256dh),
+      auth: String(subscription.keys.auth),
+      wickets: preferences?.wickets !== false,
+      boundaries: Boolean(preferences?.boundaries),
+      inningsEnd: preferences?.inningsEnd !== false,
+      matchStart: Boolean(preferences?.matchStart),
+      followedTeam: preferences?.followedTeam ? String(preferences.followedTeam) : null,
+    });
+    res.status(201).json({ status: 'subscribed' });
+  });
+
+  app.delete('/api/push/unsubscribe', (req, res) => {
+    const endpoint = String(req.body?.endpoint || '');
+    if (endpoint) removePushSubscription(db, endpoint);
+    res.json({ status: 'unsubscribed' });
+  });
+
+  // Real-time external sports feeds
   app.get(
     '/api/live-scores',
     asyncHandler(async (req, res) => {
@@ -155,7 +195,7 @@ export function createApp(db: DatabaseSync, hub?: WsHub, simulator?: MatchSimula
     })
   );
 
-  // Auth
+  // Auth & Personalization
   app.post(
     '/api/auth/signup',
     asyncHandler(async (req, res) => {
@@ -196,13 +236,58 @@ export function createApp(db: DatabaseSync, hub?: WsHub, simulator?: MatchSimula
     res.json({ user: req.user });
   });
 
+  app.get('/api/auth/preferences', requireAuth, (req: AuthRequest, res) => {
+    const row = db
+      .prepare('SELECT followed_teams_json, followed_players_json FROM user_preferences WHERE user_id = ?')
+      .get(req.user!.id) as { followed_teams_json: string; followed_players_json: string } | undefined;
+    res.json({
+      followedTeams: row ? (JSON.parse(row.followed_teams_json) as string[]) : [],
+      followedPlayers: row ? (JSON.parse(row.followed_players_json) as string[]) : [],
+    });
+  });
+
+  app.put('/api/auth/preferences', requireAuth, (req: AuthRequest, res) => {
+    const teams = Array.isArray(req.body?.followedTeams)
+      ? req.body.followedTeams.map((t: unknown) => String(t).trim()).filter(Boolean).slice(0, 15)
+      : [];
+    const players = Array.isArray(req.body?.followedPlayers)
+      ? req.body.followedPlayers.map((p: unknown) => String(p).trim()).filter(Boolean).slice(0, 20)
+      : [];
+    const now = new Date().toISOString();
+    db.prepare(`
+      INSERT INTO user_preferences (user_id, followed_teams_json, followed_players_json, updated_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(user_id) DO UPDATE SET
+        followed_teams_json = excluded.followed_teams_json,
+        followed_players_json = excluded.followed_players_json,
+        updated_at = excluded.updated_at
+    `).run(req.user!.id, JSON.stringify(teams), JSON.stringify(players), now);
+    res.json({ followedTeams: teams, followedPlayers: players });
+  });
+
   // Matches
   app.get('/api/matches', (_req, res) => {
-    const rows = db.prepare('SELECT id FROM matches ORDER BY created_at ASC').all() as {
-      id: string;
-    }[];
+    const rows = db.prepare('SELECT id FROM matches ORDER BY created_at ASC').all() as { id: string }[];
     const matches = rows.map((r) => getMatchInfo(db, r.id)).filter(Boolean);
     res.json({ matches });
+  });
+
+  app.post('/api/matches', requireAuth, requireAdmin, (req, res) => {
+    const title = String(req.body?.title || '').trim();
+    const teamA = String(req.body?.teamA || '').trim().toUpperCase();
+    const teamB = String(req.body?.teamB || '').trim().toUpperCase();
+    const maxOvers = Math.max(1, Math.min(20, Number(req.body?.maxOvers || 5)));
+    if (!title || !teamA || !teamB) {
+      res.status(400).json({ error: 'title, teamA, and teamB are required' });
+      return;
+    }
+    const id = `match-${crypto.randomUUID().slice(0, 8)}`;
+    const now = new Date().toISOString();
+    db.prepare(`
+      INSERT INTO matches (id, title, team_a, team_b, status, current_innings, max_overs, cycle, last_seq, last_reset_seq, slow_mode_sec, created_at)
+      VALUES (?, ?, ?, ?, 'live', 1, ?, 1, 0, 0, 0, ?)
+    `).run(id, title, teamA, teamB, maxOvers, now);
+    res.status(201).json({ match: getMatchInfo(db, id, true) });
   });
 
   app.get('/api/matches/:id', (req, res) => {
@@ -217,8 +302,30 @@ export function createApp(db: DatabaseSync, hub?: WsHub, simulator?: MatchSimula
       )
       .all(req.params.id) as Record<string, unknown>[];
 
+    const recaps = db
+      .prepare(
+        'SELECT id, innings, over_num, runs, wickets, summary, created_at FROM over_recaps WHERE match_id = ? AND cycle = ? ORDER BY innings DESC, over_num DESC LIMIT 6'
+      )
+      .all(req.params.id, match.cycle) as Record<string, unknown>[];
+
+    const sc = match.scorecard;
+    const topBat = [...sc.batsmen].sort((a, b) => b.runs - a.runs)[0];
+    const stateOfTheMatch =
+      sc.legalBalls === 0 && sc.runs === 0
+        ? `${match.title} is ready for play.`
+        : `${sc.battingTeam} ${sc.runs}/${sc.wickets} (${sc.overs} ov, RR ${sc.runRate}). ${match.equation.equation}.${topBat ? ` Top batter: ${topBat.name} ${topBat.runs} (${topBat.balls}).` : ''}`;
+
     res.json({
       match,
+      stateOfTheMatch,
+      overRecaps: recaps.map((r) => ({
+        id: r.id,
+        innings: Number(r.innings),
+        over: Number(r.over_num),
+        runs: Number(r.runs),
+        wickets: Number(r.wickets),
+        summary: String(r.summary),
+      })),
       inningsSummaries: summaries.map((s) => ({
         id: s.id,
         matchId: s.match_id,
@@ -247,7 +354,61 @@ export function createApp(db: DatabaseSync, hub?: WsHub, simulator?: MatchSimula
     res.json({ balls });
   });
 
-  // Predictions (scoped by match.cycle so cycle 2+ resets cleanly)
+  // Share Card SVG & Open Graph HTML
+  app.get('/api/matches/:id/share-card.svg', (req, res) => {
+    const match = getMatchInfo(db, req.params.id);
+    if (!match) {
+      res.status(404).send('Not found');
+      return;
+    }
+    const sc = match.scorecard;
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="800" height="420" viewBox="0 0 800 420">
+      <rect width="800" height="420" rx="24" fill="#090d16"/>
+      <rect x="20" y="20" width="760" height="380" rx="20" fill="#0f172a" stroke="#10b981" stroke-opacity="0.4" stroke-width="2"/>
+      <text x="50" y="70" fill="#10b981" font-family="system-ui,sans-serif" font-size="22" font-weight="700">KRIKBUZZ LIVE · MATCH CENTRE</text>
+      <text x="50" y="110" fill="#e2e8f0" font-family="system-ui,sans-serif" font-size="28" font-weight="700">${escapeXml(match.title)}</text>
+      <text x="50" y="195" fill="#ffffff" font-family="system-ui,sans-serif" font-size="64" font-weight="800">${escapeXml(sc.battingTeam)} ${sc.runs}/${sc.wickets}</text>
+      <text x="50" y="240" fill="#94a3b8" font-family="system-ui,sans-serif" font-size="24">${escapeXml(sc.overs)} overs · Run Rate ${escapeXml(sc.runRate)}</text>
+      <text x="50" y="295" fill="#34d399" font-family="system-ui,sans-serif" font-size="22" font-weight="600">${escapeXml(match.equation.equation)}</text>
+      <text x="50" y="340" fill="#cbd5e1" font-family="system-ui,sans-serif" font-size="18">Win Prob: ${escapeXml(match.teamA)} ${match.equation.winProbA}%  |  ${escapeXml(match.teamB)} ${match.equation.winProbB}%</text>
+      <text x="50" y="378" fill="#64748b" font-family="system-ui,sans-serif" font-size="16">${escapeXml(config.publicUrl)}</text>
+    </svg>`;
+    res.setHeader('Content-Type', 'image/svg+xml');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.send(svg);
+  });
+
+  app.get('/share/:id', (req, res) => {
+    const match = getMatchInfo(db, req.params.id);
+    if (!match) {
+      res.redirect('/');
+      return;
+    }
+    const sc = match.scorecard;
+    const title = `${sc.battingTeam} ${sc.runs}/${sc.wickets} (${sc.overs} ov) · ${match.title}`;
+    const desc = `${match.equation.equation} | Win Prob: ${match.teamA} ${match.equation.winProbA}% vs ${match.teamB} ${match.equation.winProbB}%`;
+    const imgUrl = `${config.publicUrl}/api/matches/${encodeURIComponent(match.id)}/share-card.svg`;
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.send(`<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <title>${escapeXml(title)}</title>
+  <meta property="og:type" content="website"/>
+  <meta property="og:title" content="${escapeXml(title)}"/>
+  <meta property="og:description" content="${escapeXml(desc)}"/>
+  <meta property="og:image" content="${escapeXml(imgUrl)}"/>
+  <meta name="twitter:card" content="summary_large_image"/>
+  <meta name="twitter:title" content="${escapeXml(title)}"/>
+  <meta name="twitter:description" content="${escapeXml(desc)}"/>
+  <meta name="twitter:image" content="${escapeXml(imgUrl)}"/>
+  <meta http-equiv="refresh" content="0;url=/"/>
+</head>
+<body><p>Redirecting to <a href="/">Krikbuzz Live</a>...</p></body>
+</html>`);
+  });
+
+  // Predictions (Over + Next-Ball + Streaks/Badges + Bot)
   app.post('/api/matches/:id/predictions', requireAuth, (req: AuthRequest, res) => {
     const matchId = String(req.params.id);
     const match = getMatchInfo(db, matchId, true);
@@ -346,62 +507,223 @@ export function createApp(db: DatabaseSync, hub?: WsHub, simulator?: MatchSimula
     });
   });
 
-  // Leaderboard (scoped to current match cycle)
+  // Next-ball predictions
+  app.post('/api/matches/:id/ball-predictions', requireAuth, (req: AuthRequest, res) => {
+    const matchId = String(req.params.id);
+    const match = getMatchInfo(db, matchId, true);
+    if (!match) {
+      res.status(404).json({ error: 'Match not found' });
+      return;
+    }
+    const outcome = req.body?.outcome as BallPredictionOutcome;
+    if (!VALID_BALL_OUTCOMES.has(outcome)) {
+      res.status(400).json({ error: 'outcome must be one of dot, 1, 2, 4, 6, wicket' });
+      return;
+    }
+    const targetSeq = match.latestSeq + 1;
+    const existing = db
+      .prepare('SELECT id FROM ball_predictions WHERE match_id = ? AND user_id = ? AND target_seq = ?')
+      .get(matchId, req.user!.id, targetSeq);
+    if (existing) {
+      res.status(409).json({ error: `Already predicted ball #${targetSeq}` });
+      return;
+    }
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    db.prepare(`
+      INSERT INTO ball_predictions (id, match_id, user_id, cycle, target_seq, outcome, points_awarded, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, NULL, ?)
+    `).run(id, matchId, req.user!.id, match.cycle, targetSeq, outcome, now);
+
+    res.status(201).json({
+      ballPrediction: { id, targetSeq, outcome, pointsAwarded: null, createdAt: now },
+    });
+  });
+
+  app.get('/api/matches/:id/ball-predictions', requireAuth, (req: AuthRequest, res) => {
+    const rows = db
+      .prepare(
+        'SELECT id, target_seq, outcome, points_awarded, created_at FROM ball_predictions WHERE match_id = ? AND user_id = ? ORDER BY target_seq DESC LIMIT 10'
+      )
+      .all(req.params.id, req.user!.id) as Record<string, unknown>[];
+    res.json({
+      ballPredictions: rows.map((r) => ({
+        id: r.id,
+        targetSeq: Number(r.target_seq),
+        outcome: r.outcome,
+        pointsAwarded: r.points_awarded !== null ? Number(r.points_awarded) : null,
+        createdAt: r.created_at,
+      })),
+    });
+  });
+
+  // Leaderboard (Over + Ball predictions + KrikBot + Streaks & Badges + optional League filter)
   app.get('/api/matches/:id/leaderboard', (req, res) => {
     const match = getMatchInfo(db, req.params.id);
     if (!match) {
       res.status(404).json({ error: 'Match not found' });
       return;
     }
+    const leagueId = req.query.leagueId ? String(req.query.leagueId) : null;
 
     const rows = db
       .prepare(`
       SELECT
         u.id AS user_id,
         u.name AS name,
-        COALESCE(SUM(p.points_awarded), 0) AS points,
-        COUNT(p.id) AS predictions_count,
-        SUM(CASE WHEN p.points_awarded = 10 THEN 1 ELSE 0 END) AS exact_hits
-      FROM predictions p
-      JOIN users u ON u.id = p.user_id
-      WHERE p.match_id = ? AND p.cycle = ?
-      GROUP BY u.id, u.name
+        COALESCE((SELECT SUM(p.points_awarded) FROM predictions p WHERE p.user_id = u.id AND p.match_id = ? AND p.cycle = ?), 0)
+        + COALESCE((SELECT SUM(bp.points_awarded) FROM ball_predictions bp WHERE bp.user_id = u.id AND bp.match_id = ? AND bp.cycle = ?), 0) AS points,
+        (SELECT COUNT(*) FROM predictions p WHERE p.user_id = u.id AND p.match_id = ? AND p.cycle = ?)
+        + (SELECT COUNT(*) FROM ball_predictions bp WHERE bp.user_id = u.id AND bp.match_id = ? AND bp.cycle = ?) AS predictions_count,
+        (SELECT COUNT(*) FROM predictions p WHERE p.user_id = u.id AND p.match_id = ? AND p.cycle = ? AND p.points_awarded = 10)
+        + (SELECT COUNT(*) FROM ball_predictions bp WHERE bp.user_id = u.id AND bp.match_id = ? AND bp.cycle = ? AND bp.points_awarded = 5) AS exact_hits
+      FROM users u
+      WHERE (
+        EXISTS (SELECT 1 FROM predictions p WHERE p.user_id = u.id AND p.match_id = ? AND p.cycle = ?)
+        OR EXISTS (SELECT 1 FROM ball_predictions bp WHERE bp.user_id = u.id AND bp.match_id = ? AND bp.cycle = ?)
+      )
+      ${leagueId ? 'AND EXISTS (SELECT 1 FROM league_members lm WHERE lm.league_id = ? AND lm.user_id = u.id)' : ''}
       ORDER BY points DESC, exact_hits DESC, predictions_count ASC
       LIMIT 50
     `)
-      .all(req.params.id, match.cycle) as Record<string, unknown>[];
+      .all(
+        ...(leagueId
+          ? [
+              req.params.id, match.cycle,
+              req.params.id, match.cycle,
+              req.params.id, match.cycle,
+              req.params.id, match.cycle,
+              req.params.id, match.cycle,
+              req.params.id, match.cycle,
+              req.params.id, match.cycle,
+              req.params.id, match.cycle,
+              leagueId,
+            ]
+          : [
+              req.params.id, match.cycle,
+              req.params.id, match.cycle,
+              req.params.id, match.cycle,
+              req.params.id, match.cycle,
+              req.params.id, match.cycle,
+              req.params.id, match.cycle,
+              req.params.id, match.cycle,
+              req.params.id, match.cycle,
+            ])
+      ) as Record<string, unknown>[];
 
-    res.json({
-      leaderboard: rows.map((r, idx) => ({
+    const leaderboard = rows.map((r, idx) => {
+      const exactHits = Number(r.exact_hits);
+      const points = Number(r.points);
+      const badges: string[] = [];
+      if (r.user_id === 'krikbot-ai') badges.push('Bot');
+      if (exactHits >= 1) badges.push(`${exactHits} Correct`);
+      if (exactHits >= 3) badges.push('On Fire');
+      if (points >= 20) badges.push('Sharpshooter');
+      return {
         rank: idx + 1,
-        userId: r.user_id,
-        name: r.name,
-        points: Number(r.points),
+        userId: String(r.user_id),
+        name: String(r.name),
+        points,
         predictionsCount: Number(r.predictions_count),
-        exactHits: Number(r.exact_hits),
+        exactHits,
+        badges,
+      };
+    });
+
+    res.json({ leaderboard });
+  });
+
+  // Private Leagues
+  app.get('/api/leagues', requireAuth, (req: AuthRequest, res) => {
+    const rows = db
+      .prepare(`
+      SELECT l.id, l.name, l.code, l.created_at,
+        (SELECT COUNT(*) FROM league_members lm2 WHERE lm2.league_id = l.id) AS members_count
+      FROM leagues l
+      JOIN league_members lm ON lm.league_id = l.id
+      WHERE lm.user_id = ?
+      ORDER BY l.created_at DESC
+    `)
+      .all(req.user!.id) as Record<string, unknown>[];
+    res.json({
+      leagues: rows.map((r) => ({
+        id: r.id,
+        name: r.name,
+        code: r.code,
+        membersCount: Number(r.members_count),
       })),
     });
   });
 
-  // Chat
+  app.post('/api/leagues', requireAuth, (req: AuthRequest, res) => {
+    const name = String(req.body?.name || '').trim().slice(0, 40);
+    if (!name) {
+      res.status(400).json({ error: 'League name is required' });
+      return;
+    }
+    const id = crypto.randomUUID();
+    const code = crypto.randomBytes(3).toString('hex').toUpperCase();
+    const now = new Date().toISOString();
+    db.prepare('INSERT INTO leagues (id, name, code, owner_id, created_at) VALUES (?, ?, ?, ?, ?)').run(
+      id,
+      name,
+      code,
+      req.user!.id,
+      now
+    );
+    db.prepare('INSERT INTO league_members (league_id, user_id, joined_at) VALUES (?, ?, ?)').run(
+      id,
+      req.user!.id,
+      now
+    );
+    res.status(201).json({ league: { id, name, code, membersCount: 1 } });
+  });
+
+  app.post('/api/leagues/join', requireAuth, (req: AuthRequest, res) => {
+    const code = String(req.body?.code || '').trim().toUpperCase();
+    const league = db.prepare('SELECT id, name, code FROM leagues WHERE code = ?').get(code) as
+      | { id: string; name: string; code: string }
+      | undefined;
+    if (!league) {
+      res.status(404).json({ error: 'League code not found' });
+      return;
+    }
+    db.prepare(
+      'INSERT OR IGNORE INTO league_members (league_id, user_id, joined_at) VALUES (?, ?, ?)'
+    ).run(league.id, req.user!.id, new Date().toISOString());
+    res.json({ league });
+  });
+
+  // Chat + Reactions + Pin + Report + Delete + Polls
   app.get('/api/matches/:id/chat', (req, res) => {
     const rows = db
       .prepare(
-        'SELECT id, match_id, user_id, user_name, user_role, text, created_at FROM chat_messages WHERE match_id = ? ORDER BY created_at DESC LIMIT 50'
+        'SELECT id, match_id, user_id, user_name, user_role, text, is_pinned, created_at FROM chat_messages WHERE match_id = ? ORDER BY is_pinned DESC, created_at DESC LIMIT 50'
       )
       .all(req.params.id) as Record<string, unknown>[];
 
-    res.json({
-      messages: rows.reverse().map((r) => ({
-        id: r.id,
-        matchId: r.match_id,
-        userId: r.user_id,
-        userName: r.user_name,
-        userRole: r.user_role,
-        text: r.text,
-        createdAt: r.created_at,
-      })),
-    });
+    const reactionsStmt = db.prepare(
+      'SELECT emoji, COUNT(*) AS cnt FROM chat_reactions WHERE message_id = ? GROUP BY emoji'
+    );
+
+    const messages = rows
+      .reverse()
+      .map((r) => {
+        const reacts = reactionsStmt.all(String(r.id)) as Array<{ emoji: string; cnt: number }>;
+        return {
+          id: r.id,
+          matchId: r.match_id,
+          userId: r.user_id,
+          userName: r.user_name,
+          userRole: r.user_role,
+          text: r.text,
+          isPinned: Boolean(r.is_pinned),
+          reactions: reacts.map((x) => ({ emoji: x.emoji, count: Number(x.cnt) })),
+          createdAt: r.created_at,
+        };
+      });
+
+    res.json({ messages });
   });
 
   app.post(
@@ -409,14 +731,31 @@ export function createApp(db: DatabaseSync, hub?: WsHub, simulator?: MatchSimula
     requireAuth,
     asyncHandler(async (req, res) => {
       const matchId = String(req.params.id);
-      const match = db.prepare('SELECT id FROM matches WHERE id = ?').get(matchId);
+      const match = getMatchInfo(db, matchId);
       if (!match) {
         res.status(404).json({ error: 'Match not found' });
         return;
       }
 
       const userId = req.user!.id;
-      // Count EVERY chat attempt (including blocked messages) toward the 5/10s limit
+      const userRow = db.prepare('SELECT muted_until FROM users WHERE id = ?').get(userId) as
+        | { muted_until: string | null }
+        | undefined;
+      if (userRow?.muted_until && new Date(userRow.muted_until).getTime() > Date.now()) {
+        res.status(403).json({ error: 'You are temporarily muted by a moderator' });
+        return;
+      }
+
+      if (match.slowModeSec > 0 && req.user!.role !== 'admin') {
+        const slowRl = await limiter.consume(`slow:${matchId}:${userId}`, 1, match.slowModeSec * 1000);
+        if (!slowRl.allowed) {
+          res.status(429).json({
+            error: `Slow mode active: wait ${slowRl.retryAfterSec}s before sending another message`,
+          });
+          return;
+        }
+      }
+
       const rl = await limiter.consume(`chat:${userId}`, 5, 10_000);
       if (!rl.allowed) {
         res.status(429).json({ error: 'Rate limit exceeded: max 5 messages per 10 seconds' });
@@ -437,12 +776,14 @@ export function createApp(db: DatabaseSync, hub?: WsHub, simulator?: MatchSimula
         userName: req.user!.name,
         userRole: req.user!.role,
         text,
+        isPinned: false,
+        reactions: [],
         createdAt: new Date().toISOString(),
       };
 
       db.prepare(`
-        INSERT INTO chat_messages (id, match_id, user_id, user_name, user_role, text, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO chat_messages (id, match_id, user_id, user_name, user_role, text, is_pinned, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, 0, ?)
       `).run(msg.id, msg.matchId, msg.userId, msg.userName, msg.userRole, msg.text, msg.createdAt);
 
       hub?.publish({ type: 'chat', matchId, data: msg });
@@ -450,7 +791,164 @@ export function createApp(db: DatabaseSync, hub?: WsHub, simulator?: MatchSimula
     })
   );
 
-  // Ask the match (AI Q&A) with rate limit & input cap
+  app.post('/api/matches/:id/chat/:msgId/react', requireAuth, (req: AuthRequest, res) => {
+    const emoji = String(req.body?.emoji || '');
+    if (!VALID_EMOJIS.has(emoji)) {
+      res.status(400).json({ error: 'Unsupported emoji' });
+      return;
+    }
+    const msgId = String(req.params.msgId);
+    const exists = db
+      .prepare('SELECT 1 FROM chat_reactions WHERE message_id = ? AND user_id = ? AND emoji = ?')
+      .get(msgId, req.user!.id, emoji);
+    if (exists) {
+      db.prepare('DELETE FROM chat_reactions WHERE message_id = ? AND user_id = ? AND emoji = ?').run(
+        msgId,
+        req.user!.id,
+        emoji
+      );
+    } else {
+      db.prepare(
+        'INSERT INTO chat_reactions (message_id, user_id, emoji, created_at) VALUES (?, ?, ?, ?)'
+      ).run(msgId, req.user!.id, emoji, new Date().toISOString());
+    }
+    const counts = db
+      .prepare('SELECT emoji, COUNT(*) AS cnt FROM chat_reactions WHERE message_id = ? GROUP BY emoji')
+      .all(msgId) as Array<{ emoji: string; cnt: number }>;
+    const reactions = counts.map((c) => ({ emoji: c.emoji, count: Number(c.cnt) }));
+    hub?.publish({
+      type: 'chat_reaction',
+      matchId: String(req.params.id),
+      data: { messageId: msgId, reactions },
+    });
+    res.json({ messageId: msgId, reactions });
+  });
+
+  app.post('/api/matches/:id/chat/:msgId/report', requireAuth, (req: AuthRequest, res) => {
+    const reason = String(req.body?.reason || 'Inappropriate content').slice(0, 200);
+    db.prepare(
+      'INSERT INTO chat_reports (id, message_id, reporter_id, reason, created_at) VALUES (?, ?, ?, ?, ?)'
+    ).run(crypto.randomUUID(), String(req.params.msgId), req.user!.id, reason, new Date().toISOString());
+    res.status(201).json({ status: 'reported' });
+  });
+
+  app.post('/api/matches/:id/chat/:msgId/pin', requireAuth, requireAdmin, (req, res) => {
+    const msgId = String(req.params.msgId);
+    const row = db.prepare('SELECT is_pinned FROM chat_messages WHERE id = ?').get(msgId) as
+      | { is_pinned: number }
+      | undefined;
+    if (!row) {
+      res.status(404).json({ error: 'Message not found' });
+      return;
+    }
+    const nextPinned = row.is_pinned ? 0 : 1;
+    db.prepare('UPDATE chat_messages SET is_pinned = ? WHERE id = ?').run(nextPinned, msgId);
+    hub?.publish({
+      type: 'chat_pin',
+      matchId: String(req.params.id),
+      data: { messageId: msgId, isPinned: Boolean(nextPinned) },
+    });
+    res.json({ messageId: msgId, isPinned: Boolean(nextPinned) });
+  });
+
+  app.delete('/api/matches/:id/chat/:msgId', requireAuth, requireAdmin, (req, res) => {
+    const msgId = String(req.params.msgId);
+    db.prepare('DELETE FROM chat_reactions WHERE message_id = ?').run(msgId);
+    db.prepare('DELETE FROM chat_messages WHERE id = ?').run(msgId);
+    hub?.publish({
+      type: 'chat_delete',
+      matchId: String(req.params.id),
+      data: { messageId: msgId },
+    });
+    res.json({ deleted: msgId });
+  });
+
+  // Polls
+  const loadPolls = (matchId: string) => {
+    const rows = db
+      .prepare('SELECT * FROM polls WHERE match_id = ? ORDER BY created_at DESC LIMIT 5')
+      .all(matchId) as Record<string, unknown>[];
+    return rows.map((p) => {
+      const options = JSON.parse(String(p.options_json)) as string[];
+      const votes = db
+        .prepare('SELECT option_index, COUNT(*) AS cnt FROM poll_votes WHERE poll_id = ? GROUP BY option_index')
+        .all(String(p.id)) as Array<{ option_index: number; cnt: number }>;
+      const counts = options.map((_, idx) => {
+        const hit = votes.find((v) => Number(v.option_index) === idx);
+        return hit ? Number(hit.cnt) : 0;
+      });
+      return {
+        id: String(p.id),
+        matchId: String(p.match_id),
+        overNum: p.over_num !== null ? Number(p.over_num) : null,
+        question: String(p.question),
+        options,
+        counts,
+        isOpen: Boolean(p.is_open),
+        createdAt: String(p.created_at),
+      };
+    });
+  };
+
+  app.get('/api/matches/:id/polls', (req, res) => {
+    res.json({ polls: loadPolls(String(req.params.id)) });
+  });
+
+  app.post('/api/matches/:id/polls', requireAuth, requireAdmin, (req: AuthRequest, res) => {
+    const matchId = String(req.params.id);
+    const match = getMatchInfo(db, matchId);
+    if (!match) {
+      res.status(404).json({ error: 'Match not found' });
+      return;
+    }
+    const question = String(req.body?.question || '').trim().slice(0, 140);
+    const options = Array.isArray(req.body?.options)
+      ? req.body.options.map((o: unknown) => String(o).trim()).filter(Boolean).slice(0, 4)
+      : [];
+    if (!question || options.length < 2) {
+      res.status(400).json({ error: 'Question and at least 2 options are required' });
+      return;
+    }
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    db.prepare(`
+      INSERT INTO polls (id, match_id, cycle, over_num, question, options_json, created_by, is_open, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
+    `).run(id, matchId, match.cycle, req.body?.overNum ? Number(req.body.overNum) : null, question, JSON.stringify(options), req.user!.id, now);
+
+    const polls = loadPolls(matchId);
+    hub?.publish({ type: 'poll_update', matchId, data: { polls } });
+    res.status(201).json({ polls });
+  });
+
+  app.post('/api/matches/:id/polls/:pollId/vote', requireAuth, (req: AuthRequest, res) => {
+    const matchId = String(req.params.id);
+    const pollId = String(req.params.pollId);
+    const optionIndex = Number(req.body?.optionIndex);
+    const poll = db.prepare('SELECT options_json, is_open FROM polls WHERE id = ?').get(pollId) as
+      | { options_json: string; is_open: number }
+      | undefined;
+    if (!poll || !poll.is_open) {
+      res.status(404).json({ error: 'Poll not found or closed' });
+      return;
+    }
+    const opts = JSON.parse(poll.options_json) as string[];
+    if (!Number.isInteger(optionIndex) || optionIndex < 0 || optionIndex >= opts.length) {
+      res.status(400).json({ error: 'Invalid optionIndex' });
+      return;
+    }
+    db.prepare(`
+      INSERT INTO poll_votes (poll_id, user_id, option_index, created_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(poll_id, user_id) DO UPDATE SET option_index = excluded.option_index
+    `).run(pollId, req.user!.id, optionIndex, new Date().toISOString());
+
+    const polls = loadPolls(matchId);
+    hub?.publish({ type: 'poll_update', matchId, data: { polls } });
+    res.json({ polls });
+  });
+
+  // Ask the match (AI Q&A)
   app.post(
     '/api/matches/:id/ask',
     asyncHandler(async (req, res) => {
@@ -484,18 +982,18 @@ export function createApp(db: DatabaseSync, hub?: WsHub, simulator?: MatchSimula
         ? String(req.body.selectedMatchId).slice(0, 40)
         : undefined;
 
-      const answer = await answerMatchQuestion(
+      const result = await answerMatchQuestion(
         db,
         matchId,
         question,
         selectedMatchTitle,
         selectedMatchId
       );
-      res.json({ answer });
+      res.json(result);
     })
   );
 
-  // Admin simulate endpoint
+  // Admin Match & Moderation Controls
   app.post('/api/matches/:id/simulate', requireAuth, requireAdmin, (req, res) => {
     const matchId = String(req.params.id);
     const match = db.prepare('SELECT id FROM matches WHERE id = ?').get(matchId);
@@ -511,16 +1009,64 @@ export function createApp(db: DatabaseSync, hub?: WsHub, simulator?: MatchSimula
     res.status(201).json({ ball });
   });
 
-  // JSON 404 for unknown /api routes
+  app.post('/api/matches/:id/balls/manual', requireAuth, requireAdmin, (req, res) => {
+    const matchId = String(req.params.id);
+    if (!simulator) {
+      res.status(503).json({ error: 'Simulator not attached' });
+      return;
+    }
+    const ball = simulator.stepMatch(matchId, {
+      runsOffBat: Number(req.body?.runsOffBat || 0),
+      extraType: req.body?.extraType || null,
+      extras: req.body?.extras ? Number(req.body.extras) : 0,
+      isWicket: Boolean(req.body?.isWicket),
+      wicketType: req.body?.wicketType || null,
+    });
+    if (!ball) {
+      res.status(404).json({ error: 'Match not found or not live' });
+      return;
+    }
+    res.status(201).json({ ball });
+  });
+
+  app.post('/api/matches/:id/reset', requireAuth, requireAdmin, (req, res) => {
+    const matchId = String(req.params.id);
+    const match = getMatchInfo(db, matchId, true);
+    if (!match) {
+      res.status(404).json({ error: 'Match not found' });
+      return;
+    }
+    const nextCycle = match.cycle + 1;
+    db.prepare(
+      "UPDATE matches SET status = 'live', current_innings = 1, target_runs = NULL, cycle = ?, last_reset_seq = ? WHERE id = ?"
+    ).run(nextCycle, match.latestSeq, matchId);
+    invalidateMatchCache(matchId);
+    hub?.publish({ type: 'match_reset', matchId, data: { cycle: nextCycle } });
+    res.json({ cycle: nextCycle });
+  });
+
+  app.post('/api/matches/:id/slow-mode', requireAuth, requireAdmin, (req, res) => {
+    const seconds = Math.max(0, Math.min(60, Number(req.body?.seconds || 0)));
+    db.prepare('UPDATE matches SET slow_mode_sec = ? WHERE id = ?').run(seconds, String(req.params.id));
+    invalidateMatchCache(String(req.params.id));
+    res.json({ slowModeSec: seconds });
+  });
+
+  app.post('/api/admin/users/:userId/mute', requireAuth, requireAdmin, (req, res) => {
+    const minutes = Math.max(0, Math.min(1440, Number(req.body?.minutes || 0)));
+    const mutedUntil = minutes > 0 ? new Date(Date.now() + minutes * 60_000).toISOString() : null;
+    db.prepare('UPDATE users SET muted_until = ? WHERE id = ?').run(mutedUntil, String(req.params.userId));
+    res.json({ userId: req.params.userId, mutedUntil });
+  });
+
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API endpoint not found' });
   });
 
-  // Serve static frontend in production if built
   if (fs.existsSync(config.clientDistPath)) {
     app.use(express.static(config.clientDistPath));
     app.get('*', (req, res, next) => {
-      if (req.path.startsWith('/api') || req.path.startsWith('/ws')) {
+      if (req.path.startsWith('/api') || req.path.startsWith('/ws') || req.path.startsWith('/share')) {
         next();
         return;
       }
@@ -528,7 +1074,6 @@ export function createApp(db: DatabaseSync, hub?: WsHub, simulator?: MatchSimula
     });
   }
 
-  // Global JSON error handler
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     console.error('[API Error]', err);
     if (!res.headersSent) {

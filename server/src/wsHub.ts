@@ -19,7 +19,12 @@ export type HubEvent =
   | { type: 'ball'; matchId: string; data: BallRecord }
   | { type: 'commentary'; matchId: string; seq: number; commentary: string }
   | { type: 'chat'; matchId: string; data: Record<string, unknown> }
+  | { type: 'chat_reaction'; matchId: string; data: Record<string, unknown> }
+  | { type: 'chat_pin'; matchId: string; data: Record<string, unknown> }
+  | { type: 'chat_delete'; matchId: string; data: { messageId: string } }
+  | { type: 'poll_update'; matchId: string; data: Record<string, unknown> }
   | { type: 'over_scored'; matchId: string; data: Record<string, unknown> }
+  | { type: 'over_recap'; matchId: string; data: Record<string, unknown> }
   | { type: 'innings_summary'; matchId: string; data: Record<string, unknown> }
   | { type: 'match_reset'; matchId: string; data: Record<string, unknown> };
 

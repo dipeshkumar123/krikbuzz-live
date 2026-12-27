@@ -1,10 +1,15 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type {
+  BallPredictionOutcome,
   BallRecord,
   BatsmanStat,
   BowlerStat,
+  FallOfWicket,
   InningsScore,
+  MatchEquation,
   MatchInfo,
+  OverSummary,
+  PartnershipStat,
   PredictionBucket,
 } from './types.js';
 
@@ -95,6 +100,65 @@ export function getLatestSeq(db: DatabaseSync, matchId: string): number {
   return Math.max(ballRow ? Number(ballRow.max_seq) : 0, matchRow ? Number(matchRow.last_seq) : 0);
 }
 
+export function computeWinProbability(
+  teamA: string,
+  teamB: string,
+  currentInnings: number,
+  maxOvers: number,
+  targetRuns: number | null,
+  scorecard: InningsScore
+): MatchEquation {
+  const maxBalls = maxOvers * 6;
+  const ballsRemaining = Math.max(0, maxBalls - scorecard.legalBalls);
+  const wicketsLeft = Math.max(0, 10 - scorecard.wickets);
+
+  if (currentInnings === 1) {
+    // Project 1st innings score vs par (10 RPO in 5-over cricket)
+    const parRate = 10.0;
+    const currentRr = scorecard.legalBalls > 0 ? (scorecard.runs * 6) / scorecard.legalBalls : parRate;
+    const projected = scorecard.runs + (ballsRemaining / 6) * (currentRr * 0.55 + parRate * 0.45);
+    const parTotal = maxOvers * parRate;
+    const z = (projected - parTotal) * 0.08 + (wicketsLeft - 7) * 0.15;
+    const probA = Math.min(92, Math.max(8, Math.round((1 / (1 + Math.exp(-z))) * 100)));
+    return {
+      winProbA: probA,
+      winProbB: 100 - probA,
+      equation: `${teamA} 1st Inns · Proj ${Math.round(projected)}`,
+      requiredRunRate: null,
+    };
+  }
+
+  const target = targetRuns || 1;
+  const runsNeeded = Math.max(0, target - scorecard.runs);
+  if (runsNeeded === 0) {
+    return {
+      winProbA: 0,
+      winProbB: 100,
+      equation: `${teamB} won`,
+      requiredRunRate: '0.00',
+    };
+  }
+  if (ballsRemaining === 0 || wicketsLeft === 0) {
+    return {
+      winProbA: 100,
+      winProbB: 0,
+      equation: `${teamA} won by ${runsNeeded - 1} runs`,
+      requiredRunRate: null,
+    };
+  }
+
+  const rrr = (runsNeeded * 6) / ballsRemaining;
+  // Logistic model: teamB (chaser) advantage grows with lower RRR and more wickets in hand
+  const zB = (10.5 - rrr) * 0.35 + (wicketsLeft - 6) * 0.25 + (ballsRemaining > 12 ? 0.1 : -0.15);
+  const probB = Math.min(97, Math.max(3, Math.round((1 / (1 + Math.exp(-zB))) * 100)));
+  return {
+    winProbA: 100 - probB,
+    winProbB: probB,
+    equation: `${teamB} need ${runsNeeded} off ${ballsRemaining} ball${ballsRemaining === 1 ? '' : 's'}`,
+    requiredRunRate: rrr.toFixed(2),
+  };
+}
+
 export function computeInningsScore(
   balls: BallRecord[],
   innings: number,
@@ -104,10 +168,16 @@ export function computeInningsScore(
   const innBalls = balls.filter((b) => b.innings === innings);
   const batsmenMap = new Map<string, BatsmanStat>();
   const bowlersMap = new Map<string, BowlerStat>();
+  const overMap = new Map<number, { runs: number; wickets: number; cumRuns: number }>();
+  const fallOfWickets: FallOfWicket[] = [];
+  const partnerships: PartnershipStat[] = [];
 
   let runs = 0;
   let wickets = 0;
   let legalBalls = 0;
+  let partRuns = 0;
+  let partBalls = 0;
+  let partBatters = '';
 
   const ensureBatsman = (name: string): BatsmanStat => {
     let b = batsmenMap.get(name);
@@ -128,9 +198,20 @@ export function computeInningsScore(
   };
 
   for (const ball of innBalls) {
-    runs += ball.runsOffBat + ball.extras;
+    const ballRuns = ball.runsOffBat + ball.extras;
+    runs += ballRuns;
     if (ball.isLegal) legalBalls += 1;
     if (ball.isWicket) wickets += 1;
+
+    partBatters = `${ball.batsman} & ${ball.nonStriker}`;
+    partRuns += ballRuns;
+    if (ball.isLegal) partBalls += 1;
+
+    const ovEntry = overMap.get(ball.over) || { runs: 0, wickets: 0, cumRuns: runs };
+    ovEntry.runs += ballRuns;
+    if (ball.isWicket) ovEntry.wickets += 1;
+    ovEntry.cumRuns = runs;
+    overMap.set(ball.over, ovEntry);
 
     const bat = ensureBatsman(ball.batsman);
     ensureBatsman(ball.nonStriker);
@@ -146,18 +227,41 @@ export function computeInningsScore(
       const dismissed = ensureBatsman(ball.dismissedPlayer);
       dismissed.out = true;
       dismissed.dismissal = `${ball.wicketType || 'out'} b ${ball.bowler}`;
+      fallOfWickets.push({
+        wicket: wickets,
+        runs,
+        over: formatOvers(legalBalls),
+        player: ball.dismissedPlayer,
+      });
+      partnerships.push({
+        wicketNumber: wickets,
+        batters: partBatters,
+        runs: partRuns,
+        balls: partBalls,
+      });
+      partRuns = 0;
+      partBalls = 0;
     }
 
     const bw = ensureBowler(ball.bowler);
     if (ball.isLegal) bw.legalBalls += 1;
     if (ball.extraType !== 'bye' && ball.extraType !== 'legbye') {
-      bw.runsConceded += ball.runsOffBat + ball.extras;
+      bw.runsConceded += ballRuns;
     }
     if (ball.isWicket && ball.wicketType !== 'runout') {
       bw.wickets += 1;
     }
     bw.overs = formatOvers(bw.legalBalls);
     bw.economy = bw.legalBalls > 0 ? ((bw.runsConceded * 6) / bw.legalBalls).toFixed(2) : '0.00';
+  }
+
+  if (partBatters && (partRuns > 0 || partBalls > 0)) {
+    partnerships.push({
+      wicketNumber: wickets + 1,
+      batters: `${partBatters} (unbroken)`,
+      runs: partRuns,
+      balls: partBalls,
+    });
   }
 
   const lastBall = innBalls[innBalls.length - 1];
@@ -170,6 +274,15 @@ export function computeInningsScore(
       if (b.extraType === 'noball') return `${b.runsOffBat + b.extras}nb`;
       return String(b.runsOffBat + b.extras);
     });
+
+  const overBreakdown: OverSummary[] = Array.from(overMap.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([over, val]) => ({
+      over,
+      runs: val.runs,
+      wickets: val.wickets,
+      cumulativeRuns: val.cumRuns,
+    }));
 
   return {
     innings,
@@ -187,6 +300,9 @@ export function computeInningsScore(
     striker: lastBall ? lastBall.batsman : null,
     nonStriker: lastBall ? lastBall.nonStriker : null,
     currentBowler: lastBall ? lastBall.bowler : null,
+    overBreakdown,
+    partnerships,
+    fallOfWickets,
   };
 }
 
@@ -206,8 +322,11 @@ export function getMatchInfo(db: DatabaseSync, matchId: string, skipCache = fals
   const cycle = Number(row.cycle || 1);
   const cycleBalls = getBallsForCycle(db, matchId, cycle);
   const currentInnings = Number(row.current_innings);
+  const maxOvers = Number(row.max_overs);
   const teamA = String(row.team_a);
   const teamB = String(row.team_b);
+  const targetRuns =
+    row.target_runs !== null && row.target_runs !== undefined ? Number(row.target_runs) : null;
 
   const battingTeam = currentInnings === 1 ? teamA : teamB;
   const bowlingTeam = currentInnings === 1 ? teamB : teamA;
@@ -215,6 +334,14 @@ export function getMatchInfo(db: DatabaseSync, matchId: string, skipCache = fals
   const scorecard = computeInningsScore(cycleBalls, currentInnings, battingTeam, bowlingTeam);
   const firstInnings =
     currentInnings === 2 ? computeInningsScore(cycleBalls, 1, teamA, teamB) : undefined;
+  const equation = computeWinProbability(
+    teamA,
+    teamB,
+    currentInnings,
+    maxOvers,
+    targetRuns,
+    scorecard
+  );
 
   const latestSeq = getLatestSeq(db, matchId);
 
@@ -225,10 +352,12 @@ export function getMatchInfo(db: DatabaseSync, matchId: string, skipCache = fals
     teamB,
     status: String(row.status) as MatchInfo['status'],
     currentInnings,
-    maxOvers: Number(row.max_overs),
-    targetRuns: row.target_runs !== null && row.target_runs !== undefined ? Number(row.target_runs) : null,
+    maxOvers,
+    targetRuns,
     cycle,
     latestSeq,
+    slowModeSec: Number(row.slow_mode_sec || 0),
+    equation,
     scorecard,
     firstInnings,
   };
@@ -279,4 +408,33 @@ export function scoreOverPredictions(
   }
 
   return { actualRuns, actualBucket, scoredCount: pending.length };
+}
+
+export function getBallOutcomeCategory(ball: BallRecord): BallPredictionOutcome {
+  if (ball.isWicket) return 'wicket';
+  const total = ball.runsOffBat + ball.extras;
+  if (total === 0) return 'dot';
+  if (total === 1) return '1';
+  if (total === 2 || total === 3) return '2';
+  if (ball.runsOffBat === 4) return '4';
+  if (ball.runsOffBat === 6) return '6';
+  return total >= 4 ? '4' : '1';
+}
+
+export function scoreBallPredictions(
+  db: DatabaseSync,
+  matchId: string,
+  ball: BallRecord
+): void {
+  const actual = getBallOutcomeCategory(ball);
+  const pending = db
+    .prepare(
+      'SELECT id, outcome FROM ball_predictions WHERE match_id = ? AND target_seq = ? AND points_awarded IS NULL'
+    )
+    .all(matchId, ball.seq) as { id: string; outcome: BallPredictionOutcome }[];
+
+  const stmt = db.prepare('UPDATE ball_predictions SET points_awarded = ? WHERE id = ?');
+  for (const p of pending) {
+    stmt.run(p.outcome === actual ? 5 : 0, p.id);
+  }
 }

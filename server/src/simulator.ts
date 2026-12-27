@@ -3,9 +3,11 @@ import crypto from 'node:crypto';
 import {
   formatOvers,
   calcRunRate,
+  getBallsForCycle,
   getLatestSeq,
   getMatchInfo,
   invalidateMatchCache,
+  scoreBallPredictions,
   scoreOverPredictions,
 } from './matchEngine.js';
 import {
@@ -13,8 +15,9 @@ import {
   generateAiBallCommentary,
   generateInningsHighlights,
 } from './aiService.js';
+import { dispatchPushAlert } from './pushService.js';
 import type { WsHub } from './wsHub.js';
-import type { BallRecord, InningsScore } from './types.js';
+import type { BallRecord, InningsScore, PredictionBucket } from './types.js';
 
 const TEAM_A_PLAYERS = [
   'Rohit Sharma',
@@ -51,6 +54,14 @@ interface MatchSimState {
   bowlerIdx: number;
 }
 
+export interface ManualBallInput {
+  runsOffBat?: number;
+  extras?: number;
+  extraType?: BallRecord['extraType'];
+  isWicket?: boolean;
+  wicketType?: BallRecord['wicketType'];
+}
+
 const LEADER_KEY = 'krikbuzz:sim:leader';
 
 export class MatchSimulator {
@@ -68,7 +79,7 @@ export class MatchSimulator {
 
   private async tryAcquireLeaderLock(ttlMs: number): Promise<boolean> {
     const redis = this.hub.getRedisClient();
-    if (!redis) return true; // Single-instance mode
+    if (!redis) return true;
     try {
       const current = await redis.get(LEADER_KEY);
       if (current === this.instanceId) {
@@ -113,7 +124,23 @@ export class MatchSimulator {
     return st;
   }
 
-  public stepMatch(matchId: string): BallRecord | null {
+  private ensureBotPrediction(matchId: string, cycle: number, innings: number, overNum: number): void {
+    const botId = 'krikbot-ai';
+    const exists = this.db
+      .prepare('SELECT id FROM predictions WHERE match_id = ? AND user_id = ? AND cycle = ? AND innings = ? AND over_num = ?')
+      .get(matchId, botId, cycle, innings, overNum);
+    if (exists) return;
+    const buckets: PredictionBucket[] = ['0-5', '6-10', '11+'];
+    const pick = buckets[Math.floor(Math.random() * buckets.length)];
+    this.db
+      .prepare(`
+      INSERT OR IGNORE INTO predictions (id, match_id, user_id, cycle, innings, over_num, bucket, points_awarded, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)
+    `)
+      .run(crypto.randomUUID(), matchId, botId, cycle, innings, overNum, pick, new Date().toISOString());
+  }
+
+  public stepMatch(matchId: string, manual?: ManualBallInput): BallRecord | null {
     if (this.transitioning.has(matchId)) return null;
     const match = getMatchInfo(this.db, matchId, true);
     if (!match || match.status !== 'live') return null;
@@ -126,7 +153,11 @@ export class MatchSimulator {
     const currentOver = Math.floor(score.legalBalls / 6) + 1;
     const ballInOver = (score.legalBalls % 6) + 1;
 
-    const roll = Math.random();
+    // Have KrikBot place a prediction for the upcoming over if not yet started
+    if (currentOver + 1 <= match.maxOvers) {
+      this.ensureBotPrediction(matchId, match.cycle, match.currentInnings, currentOver + 1);
+    }
+
     let runsOffBat = 0;
     let extras = 0;
     let extraType: BallRecord['extraType'] = null;
@@ -135,30 +166,43 @@ export class MatchSimulator {
     let wicketType: BallRecord['wicketType'] = null;
     let dismissedPlayer: string | null = null;
 
-    if (roll < 0.25) {
-      runsOffBat = 0;
-    } else if (roll < 0.56) {
-      runsOffBat = 1;
-    } else if (roll < 0.70) {
-      runsOffBat = 2;
-    } else if (roll < 0.82) {
-      runsOffBat = 4;
-    } else if (roll < 0.90) {
-      runsOffBat = 6;
-    } else if (roll < 0.94) {
-      extras = 1;
-      extraType = 'wide';
-      isLegal = false;
-    } else if (roll < 0.96) {
-      extras = 1;
-      extraType = 'noball';
-      runsOffBat = Math.random() < 0.4 ? 1 : 0;
-      isLegal = false;
+    if (manual) {
+      runsOffBat = Math.max(0, Math.min(6, Number(manual.runsOffBat || 0)));
+      extraType = manual.extraType || null;
+      extras = extraType ? Math.max(1, Number(manual.extras || 1)) : 0;
+      isLegal = extraType !== 'wide' && extraType !== 'noball';
+      isWicket = Boolean(manual.isWicket);
+      if (isWicket) {
+        wicketType = manual.wicketType || 'caught';
+        dismissedPlayer = battingSquad[st.strikerIdx] || battingSquad[0];
+      }
     } else {
-      isWicket = true;
-      const wTypes: Array<NonNullable<BallRecord['wicketType']>> = ['caught', 'bowled', 'lbw', 'runout'];
-      wicketType = wTypes[Math.floor(Math.random() * wTypes.length)];
-      dismissedPlayer = battingSquad[st.strikerIdx];
+      const roll = Math.random();
+      if (roll < 0.25) {
+        runsOffBat = 0;
+      } else if (roll < 0.56) {
+        runsOffBat = 1;
+      } else if (roll < 0.70) {
+        runsOffBat = 2;
+      } else if (roll < 0.82) {
+        runsOffBat = 4;
+      } else if (roll < 0.90) {
+        runsOffBat = 6;
+      } else if (roll < 0.94) {
+        extras = 1;
+        extraType = 'wide';
+        isLegal = false;
+      } else if (roll < 0.96) {
+        extras = 1;
+        extraType = 'noball';
+        runsOffBat = Math.random() < 0.4 ? 1 : 0;
+        isLegal = false;
+      } else {
+        isWicket = true;
+        const wTypes: Array<NonNullable<BallRecord['wicketType']>> = ['caught', 'bowled', 'lbw', 'runout'];
+        wicketType = wTypes[Math.floor(Math.random() * wTypes.length)];
+        dismissedPlayer = battingSquad[st.strikerIdx];
+      }
     }
 
     const batsman = battingSquad[st.strikerIdx] || battingSquad[0];
@@ -232,10 +276,31 @@ export class MatchSimulator {
       );
 
     this.db.prepare('UPDATE matches SET last_seq = ? WHERE id = ?').run(ball.seq, matchId);
+    scoreBallPredictions(this.db, matchId, ball);
     invalidateMatchCache(matchId);
 
-    // Broadcast ball immediately (never blocked by AI)
+    // Broadcast ball immediately
     this.hub.publish({ type: 'ball', matchId, data: ball });
+
+    // Match start push on ball 1 of innings 1
+    if (ball.innings === 1 && ball.over === 1 && ball.ballInOver === 1 && ball.isLegal) {
+      void dispatchPushAlert(this.db, 'match_start', [match.teamA, match.teamB], {
+        title: `${match.title} is underway!`,
+        body: `${batsman} faces ${bowler} in the opening delivery.`,
+      });
+    }
+
+    if (ball.isWicket) {
+      void dispatchPushAlert(this.db, 'wickets', [match.teamA, match.teamB], {
+        title: `WICKET! ${match.teamA} vs ${match.teamB}`,
+        body: `${dismissedPlayer || batsman} (${wicketType}) b ${bowler} — ${newTotalRuns}/${newTotalWickets} (${ball.oversDisplay} ov)`,
+      });
+    } else if (runsOffBat >= 4) {
+      void dispatchPushAlert(this.db, 'boundaries', [match.teamA, match.teamB], {
+        title: `${runsOffBat === 6 ? 'SIX' : 'FOUR'}! ${batsman}`,
+        body: `${batsman} hits ${bowler} for ${runsOffBat}! (${newTotalRuns}/${newTotalWickets})`,
+      });
+    }
 
     // Non-blocking AI commentary enrichment (throttled to wickets or every 6th ball)
     if (ball.isWicket || ball.seq % 6 === 0) {
@@ -247,7 +312,6 @@ export class MatchSimulator {
       });
     }
 
-    // Update batter rotation
     if (isWicket) {
       if (st.nextBatIdx < battingSquad.length) {
         st.strikerIdx = st.nextBatIdx;
@@ -259,7 +323,7 @@ export class MatchSimulator {
       st.nonStrikerIdx = tmp;
     }
 
-    // Check over completion (6th legal ball)
+    // Over completion (6th legal ball)
     const overCompleted = isLegal && newLegalBalls % 6 === 0;
     if (overCompleted) {
       const scored = scoreOverPredictions(this.db, matchId, match.cycle, match.currentInnings, currentOver);
@@ -268,30 +332,77 @@ export class MatchSimulator {
         matchId,
         data: { innings: match.currentInnings, over: currentOver, ...scored },
       });
+      this.createOverRecap(matchId, match.cycle, match.currentInnings, currentOver, bowler);
+
       const tmp = st.strikerIdx;
       st.strikerIdx = st.nonStrikerIdx;
       st.nonStrikerIdx = tmp;
       st.bowlerIdx = st.bowlerIdx <= 6 ? 10 : st.bowlerIdx - 1;
     }
 
-    // Check innings end
+    // Innings end
     const maxLegalBalls = match.maxOvers * 6;
     const chasedTarget =
       match.currentInnings === 2 && match.targetRuns !== null && newTotalRuns >= match.targetRuns;
     const inningsEnded = newLegalBalls >= maxLegalBalls || newTotalWickets >= 10 || chasedTarget;
 
     if (inningsEnded) {
-      this.transitionInningsSync(matchId, match.currentInnings, match.cycle, ball.seq);
+      this.transitionInningsSync(matchId, match.currentInnings, match.cycle, ball.seq, [
+        match.teamA,
+        match.teamB,
+      ]);
     }
 
     return ball;
+  }
+
+  private createOverRecap(
+    matchId: string,
+    cycle: number,
+    innings: number,
+    overNum: number,
+    bowler: string
+  ): void {
+    const cycleBalls = getBallsForCycle(this.db, matchId, cycle).filter(
+      (b) => b.innings === innings && b.over === overNum
+    );
+    if (cycleBalls.length === 0) return;
+
+    const runs = cycleBalls.reduce((s, b) => s + b.runsOffBat + b.extras, 0);
+    const wickets = cycleBalls.filter((b) => b.isWicket).length;
+    const fours = cycleBalls.filter((b) => b.runsOffBat === 4).length;
+    const sixes = cycleBalls.filter((b) => b.runsOffBat === 6).length;
+    const extras = cycleBalls.reduce((s, b) => s + b.extras, 0);
+
+    const parts: string[] = [`Over ${overNum} (${bowler}): ${runs} run${runs === 1 ? '' : 's'}`];
+    if (wickets > 0) parts.push(`${wickets} wicket${wickets > 1 ? 's' : ''}`);
+    if (fours > 0) parts.push(`${fours} four${fours > 1 ? 's' : ''}`);
+    if (sixes > 0) parts.push(`${sixes} six${sixes > 1 ? 'es' : ''}`);
+    if (extras > 0) parts.push(`${extras} extra${extras > 1 ? 's' : ''}`);
+    const summary = parts.join(', ') + '.';
+
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(`
+      INSERT OR IGNORE INTO over_recaps (id, match_id, cycle, innings, over_num, runs, wickets, summary, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `)
+      .run(id, matchId, cycle, innings, overNum, runs, wickets, summary, now);
+
+    this.hub.publish({
+      type: 'over_recap',
+      matchId,
+      data: { id, innings, over: overNum, runs, wickets, summary },
+    });
   }
 
   private transitionInningsSync(
     matchId: string,
     endedInnings: number,
     cycle: number,
-    lastSeq: number
+    lastSeq: number,
+    teams: string[]
   ): void {
     this.transitioning.add(matchId);
     const updatedInfo = getMatchInfo(this.db, matchId, true);
@@ -302,7 +413,6 @@ export class MatchSimulator {
 
     const endedScore: InningsScore = updatedInfo.scorecard;
 
-    // Update match state synchronously FIRST so no extra balls can land in the finished innings
     if (endedInnings === 1) {
       const target = endedScore.runs + 1;
       this.db
@@ -310,7 +420,6 @@ export class MatchSimulator {
         .run(target, matchId);
       this.states.set(matchId, { strikerIdx: 0, nonStrikerIdx: 1, nextBatIdx: 2, bowlerIdx: 10 });
       invalidateMatchCache(matchId);
-      // Resume play synchronously on next tick after brief break status
       this.db.prepare("UPDATE matches SET status = 'live' WHERE id = ?").run(matchId);
       invalidateMatchCache(matchId);
     } else {
@@ -331,8 +440,10 @@ export class MatchSimulator {
     }
 
     this.transitioning.delete(matchId);
-
-    // Generate AI innings highlights asynchronously after state transition
+    void dispatchPushAlert(this.db, 'innings_end', teams, {
+      title: `Innings ${endedInnings} Complete`,
+      body: `${endedScore.battingTeam} finished on ${endedScore.runs}/${endedScore.wickets} (${endedScore.overs} ov).`,
+    });
     void this.persistInningsHighlights(matchId, endedInnings, cycle, endedScore);
   }
 

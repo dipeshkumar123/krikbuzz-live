@@ -1,8 +1,14 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { config } from './config.js';
-import { getMatchInfo } from './matchEngine.js';
+import { getBallsForCycle, getMatchInfo } from './matchEngine.js';
 import { fetchRealLiveMatches, fetchRealMatchDetail } from './liveFeed.js';
 import type { BallRecord, InningsScore } from './types.js';
+
+export interface AskMatchResult {
+  answer: string;
+  source: string;
+  followUps: string[];
+}
 
 const BLOCKED_TERMS = [
   'fuck',
@@ -295,24 +301,49 @@ export async function answerMatchQuestion(
   question: string,
   selectedMatchTitle?: string,
   selectedMatchId?: string
-): Promise<string> {
+): Promise<AskMatchResult> {
   const q = (question || '').trim().slice(0, 300);
+  const defaultFollowUps = [
+    'Who is the top scorer?',
+    'Who is the best bowler?',
+    'Why did the last over cost so much?',
+  ];
+
   if (!q) {
-    return 'Please ask a question about the current match.';
+    return {
+      answer: 'Please ask a question about the current match.',
+      source: 'system',
+      followUps: defaultFollowUps,
+    };
   }
 
   const match = getMatchInfo(db, matchId);
   if (!match) {
-    return 'Match not found.';
+    return { answer: 'Match not found.', source: 'system', followUps: [] };
   }
 
+  const cycleBalls = getBallsForCycle(db, matchId, match.cycle);
+  const ballRangeSource =
+    cycleBalls.length > 0
+      ? `from balls ${cycleBalls[0].seq}–${cycleBalls[cycleBalls.length - 1].seq}, innings ${match.currentInnings}`
+      : `match ${match.id}, innings ${match.currentInnings}`;
+
   if (match.latestSeq === 0 && !selectedMatchId) {
-    return 'No deliveries have been bowled yet in this match, so there are no stats to answer from yet.';
+    return {
+      answer: 'No deliveries have been bowled yet in this match, so there are no stats to answer from yet.',
+      source: ballRangeSource,
+      followUps: defaultFollowUps,
+    };
   }
 
   for (const pat of UNANSWERABLE_PATTERNS) {
     if (pat.test(q)) {
-      return "I can only answer questions using the stored ball-by-ball data for this match. That detail isn't in the match records.";
+      return {
+        answer:
+          "I can only answer questions using the stored ball-by-ball data for this match. That detail isn't in the match records.",
+        source: ballRangeSource,
+        followUps: defaultFollowUps,
+      };
     }
   }
 
@@ -328,6 +359,7 @@ export async function answerMatchQuestion(
     status: match.status,
     currentInnings: match.currentInnings,
     targetRuns: match.targetRuns,
+    equation: match.equation,
     currentScorecard: {
       battingTeam: match.scorecard.battingTeam,
       runs: match.scorecard.runs,
@@ -362,79 +394,182 @@ export async function answerMatchQuestion(
 
   const lower = q.toLowerCase();
 
+  // Explain why an over cost runs from stored ball-by-ball deliveries
+  if (lower.includes('last over') || /\bover\s+\d+\b/.test(lower)) {
+    const innBalls = cycleBalls.filter((b) => b.innings === match.currentInnings);
+    if (innBalls.length > 0) {
+      const explicitOver = /\bover\s+(\d+)\b/.exec(lower);
+      const maxCompletedOver = Math.floor(match.scorecard.legalBalls / 6);
+      const targetOver = explicitOver
+        ? Number(explicitOver[1])
+        : maxCompletedOver > 0
+        ? maxCompletedOver
+        : match.scorecard.currentOver;
+      const ovBalls = innBalls.filter((b) => b.over === targetOver);
+      if (ovBalls.length > 0) {
+        const ovRuns = ovBalls.reduce((s, b) => s + b.runsOffBat + b.extras, 0);
+        const fours = ovBalls.filter((b) => b.runsOffBat === 4).length;
+        const sixes = ovBalls.filter((b) => b.runsOffBat === 6).length;
+        const extras = ovBalls.reduce((s, b) => s + b.extras, 0);
+        const wkts = ovBalls.filter((b) => b.isWicket).length;
+        const bowler = ovBalls[0].bowler;
+        const breakdown = ovBalls
+          .map((b) => (b.isWicket ? 'W' : b.extraType ? `${b.runsOffBat + b.extras}${b.extraType[0]}` : String(b.runsOffBat)))
+          .join(', ');
+        return {
+          answer: `Over ${targetOver} bowled by ${bowler} cost ${ovRuns} runs (${breakdown}): ${fours} four(s), ${sixes} six(es), ${extras} extra(s), and ${wkts} wicket(s).`,
+          source: `from balls ${ovBalls[0].seq}–${ovBalls[ovBalls.length - 1].seq}, innings ${match.currentInnings}, over ${targetOver}`,
+          followUps: ['What is the current run rate?', 'Who is the top scorer?'],
+        };
+      }
+    }
+  }
+
   // Deterministic grounded answers first for common match queries (zero hallucination, zero latency)
-  const deterministicAnswer = (): string | null => {
+  const deterministicAnswer = (): AskMatchResult | null => {
     if (selectedRealDetail) {
+      const realSource = `from ESPNcricinfo live feed (${selectedRealDetail.id})`;
       const latestInn = selectedRealDetail.innings[selectedRealDetail.innings.length - 1];
       if (lower.includes('batter') || lower.includes('batsman') || lower.includes('batting')) {
         if (selectedRealDetail.currentBatters.length > 0) {
           const list = selectedRealDetail.currentBatters
             .map((b) => `${b.name} ${b.runs} (${b.balls}b, ${b.fours}x4, ${b.sixes}x6, SR ${b.strikeRate})`)
             .join('; ');
-          return `Current batters (${selectedRealDetail.description || selectedMatchTitle}): ${list}.`;
+          return {
+            answer: `Current batters (${selectedRealDetail.description || selectedMatchTitle}): ${list}.`,
+            source: realSource,
+            followUps: ['Who is bowling right now?', 'What is the current run rate?'],
+          };
         }
-        return `No active batters listed right now for ${selectedMatchTitle || selectedRealDetail.description}. Status: ${selectedRealDetail.status || 'In progress'}.`;
+        return {
+          answer: `No active batters listed right now for ${selectedMatchTitle || selectedRealDetail.description}. Status: ${selectedRealDetail.status || 'In progress'}.`,
+          source: realSource,
+          followUps: ['Who is bowling right now?'],
+        };
       }
       if (lower.includes('bowler') || lower.includes('bowling')) {
         if (selectedRealDetail.currentBowlers.length > 0) {
           const list = selectedRealDetail.currentBowlers
             .map((bw) => `${bw.name} ${bw.overs} ov, ${bw.wickets}/${bw.runsConceded} (Econ ${bw.economy})`)
             .join('; ');
-          return `Current bowlers (${selectedRealDetail.description || selectedMatchTitle}): ${list}.`;
+          return {
+            answer: `Current bowlers (${selectedRealDetail.description || selectedMatchTitle}): ${list}.`,
+            source: realSource,
+            followUps: ['Who are the current batters?', 'What is the current run rate?'],
+          };
         }
-        return `No active bowlers listed right now for ${selectedMatchTitle || selectedRealDetail.description}. Status: ${selectedRealDetail.status || 'In progress'}.`;
+        return {
+          answer: `No active bowlers listed right now for ${selectedMatchTitle || selectedRealDetail.description}. Status: ${selectedRealDetail.status || 'In progress'}.`,
+          source: realSource,
+          followUps: ['Who are the current batters?'],
+        };
       }
       if (lower.includes('win') || lower.includes('winner')) {
         const summary = selectedRealDetail.innings
           .map((i) => `${i.teamName} ${i.runs}/${i.wickets} (${i.overs} ov)`)
           .join(' vs ');
-        return `Live situation: ${summary || selectedMatchTitle}. ${selectedRealDetail.status ? `Status: ${selectedRealDetail.status}. ` : ''}I can't predict the final winner from live data alone.`;
+        return {
+          answer: `Live situation: ${summary || selectedMatchTitle}. ${selectedRealDetail.status ? `Status: ${selectedRealDetail.status}. ` : ''}I can't predict the final winner from live data alone.`,
+          source: realSource,
+          followUps: ['Who are the current batters?', 'Who is bowling right now?'],
+        };
       }
       if (lower.includes('run rate') || /\brr\b/i.test(q)) {
         if (latestInn) {
-          return `${latestInn.teamName} is ${latestInn.runs}/${latestInn.wickets} in ${latestInn.overs} overs (Run Rate: ${latestInn.runRate}).`;
+          return {
+            answer: `${latestInn.teamName} is ${latestInn.runs}/${latestInn.wickets} in ${latestInn.overs} overs (Run Rate: ${latestInn.runRate}).`,
+            source: realSource,
+            followUps: ['Who are the current batters?', 'Who is bowling right now?'],
+          };
         }
       }
     }
 
     if (lower.includes('live match') || lower.includes('other match') || lower.includes('real match') || lower.includes('all match')) {
       if (liveFeed.matches.length === 0) {
-        return `Currently tracking ${match.title} (${match.status}: ${match.scorecard.battingTeam} ${match.scorecard.runs}/${match.scorecard.wickets} in ${match.scorecard.overs} ov).`;
+        return {
+          answer: `Currently tracking ${match.title} (${match.status}: ${match.scorecard.battingTeam} ${match.scorecard.runs}/${match.scorecard.wickets} in ${match.scorecard.overs} ov).`,
+          source: ballRangeSource,
+          followUps: defaultFollowUps,
+        };
       }
       const list = liveFeed.matches
         .slice(0, 6)
         .map((m) => m.title)
         .join(' | ');
-      return `Live matches right now: ${list}`;
+      return {
+        answer: `Live matches right now: ${list}`,
+        source: 'from ESPNcricinfo & ESPN live feeds',
+        followUps: ['Who is the top scorer?', 'What is the current run rate?'],
+      };
     }
 
     if (/\b(is|match)\b.*\blive\b/i.test(q)) {
-      return `Yes, ${match.title} is ${match.status}: ${match.scorecard.battingTeam} is ${match.scorecard.runs}/${match.scorecard.wickets} in ${match.scorecard.overs} overs (RR ${match.scorecard.runRate}).`;
+      return {
+        answer: `Yes, ${match.title} is ${match.status}: ${match.scorecard.battingTeam} is ${match.scorecard.runs}/${match.scorecard.wickets} in ${match.scorecard.overs} overs (RR ${match.scorecard.runRate}).`,
+        source: ballRangeSource,
+        followUps: defaultFollowUps,
+      };
     }
 
     if (!selectedRealDetail) {
       if (lower.includes('top scorer') || lower.includes('most runs') || lower.includes('highest score')) {
-        if (!topScorer) return 'No batsman has scored yet.';
-        return `The top scorer is ${topScorer.name} with ${topScorer.runs} runs off ${topScorer.balls} balls (${topScorer.fours} fours, ${topScorer.sixes} sixes, SR ${topScorer.strikeRate}).`;
+        if (!topScorer) {
+          return { answer: 'No batsman has scored yet.', source: ballRangeSource, followUps: defaultFollowUps };
+        }
+        return {
+          answer: `The top scorer is ${topScorer.name} with ${topScorer.runs} runs off ${topScorer.balls} balls (${topScorer.fours} fours, ${topScorer.sixes} sixes, SR ${topScorer.strikeRate}).`,
+          source: ballRangeSource,
+          followUps: ['Who is the best bowler?', 'What is the win probability?'],
+        };
       }
       if (lower.includes('top wicket') || lower.includes('most wicket') || lower.includes('best bowler')) {
-        if (!topWicketTaker) return 'No bowling figures recorded yet.';
-        return `The leading bowler is ${topWicketTaker.name} with ${topWicketTaker.wickets} wicket(s) for ${topWicketTaker.runsConceded} runs in ${topWicketTaker.overs} overs (Econ ${topWicketTaker.economy}).`;
+        if (!topWicketTaker) {
+          return { answer: 'No bowling figures recorded yet.', source: ballRangeSource, followUps: defaultFollowUps };
+        }
+        return {
+          answer: `The leading bowler is ${topWicketTaker.name} with ${topWicketTaker.wickets} wicket(s) for ${topWicketTaker.runsConceded} runs in ${topWicketTaker.overs} overs (Econ ${topWicketTaker.economy}).`,
+          source: ballRangeSource,
+          followUps: ['Who is the top scorer?', 'Why did the last over cost so much?'],
+        };
       }
       if (lower.includes('run rate') || /\brr\b/i.test(q)) {
-        return `${match.scorecard.battingTeam}'s current run rate is ${match.scorecard.runRate} (${match.scorecard.runs}/${match.scorecard.wickets} in ${match.scorecard.overs} overs).`;
+        return {
+          answer: `${match.scorecard.battingTeam}'s current run rate is ${match.scorecard.runRate} (${match.scorecard.runs}/${match.scorecard.wickets} in ${match.scorecard.overs} overs).`,
+          source: ballRangeSource,
+          followUps: ['What is the win probability?', 'How many sixes have been hit?'],
+        };
+      }
+      if (lower.includes('win prob') || lower.includes('equation')) {
+        return {
+          answer: `${match.equation.equation}. Win probability: ${match.teamA} ${match.equation.winProbA}% · ${match.teamB} ${match.equation.winProbB}%.`,
+          source: ballRangeSource,
+          followUps: ['Who is the top scorer?', 'Who is the best bowler?'],
+        };
       }
       if (lower.includes('target') || lower.includes('need')) {
         if (!match.targetRuns) {
-          return `This is the 1st innings; no target has been set yet. ${match.scorecard.battingTeam} is ${match.scorecard.runs}/${match.scorecard.wickets} (${match.scorecard.overs} ov).`;
+          return {
+            answer: `This is the 1st innings; no target has been set yet. ${match.scorecard.battingTeam} is ${match.scorecard.runs}/${match.scorecard.wickets} (${match.scorecard.overs} ov).`,
+            source: ballRangeSource,
+            followUps: ['What is the win probability?', 'Who is the top scorer?'],
+          };
         }
         const needed = Math.max(0, match.targetRuns - match.scorecard.runs);
-        return `${match.scorecard.battingTeam} needs ${needed} more run(s) to reach the target of ${match.targetRuns}.`;
+        return {
+          answer: `${match.scorecard.battingTeam} needs ${needed} more run(s) to reach the target of ${match.targetRuns}.`,
+          source: ballRangeSource,
+          followUps: ['What is the win probability?'],
+        };
       }
       if (lower.includes('six') || lower.includes('four') || lower.includes('boundar')) {
         const sixes = allBatsmen.reduce((s, b) => s + b.sixes, 0);
         const fours = allBatsmen.reduce((s, b) => s + b.fours, 0);
-        return `Across the stored deliveries, there have been ${fours} four(s) and ${sixes} six(es).`;
+        return {
+          answer: `Across the stored deliveries, there have been ${fours} four(s) and ${sixes} six(es).`,
+          source: ballRangeSource,
+          followUps: ['Who is the top scorer?', 'Why did the last over cost so much?'],
+        };
       }
     }
     return null;
@@ -472,11 +607,14 @@ export async function answerMatchQuestion(
     5000
   );
 
+  const activeSource = selectedRealDetail
+    ? `from ESPNcricinfo live feed (${selectedRealDetail.id})`
+    : ballRangeSource;
+
   if (llmAnswer && verifyNumericGrounding(llmAnswer, factsJson)) {
-    return llmAnswer;
+    return { answer: llmAnswer, source: activeSource, followUps: defaultFollowUps };
   }
 
-  // Fallback checks for specific players or live matches
   const matchedLive = liveFeed.matches.find((m) => {
     const words = m.title
       .toLowerCase()
@@ -485,17 +623,34 @@ export async function answerMatchQuestion(
     return words.some((w) => lower.includes(w));
   });
   if (matchedLive) {
-    return `Live match status: ${matchedLive.title}.`;
+    return {
+      answer: `Live match status: ${matchedLive.title}.`,
+      source: 'from ESPNcricinfo & ESPN live feeds',
+      followUps: defaultFollowUps,
+    };
   }
 
   const matchedBat = allBatsmen.find((b) => lower.includes(b.name.toLowerCase()));
   if (matchedBat) {
-    return `${matchedBat.name}: ${matchedBat.runs} runs (${matchedBat.balls} balls, ${matchedBat.fours}x4, ${matchedBat.sixes}x6, SR ${matchedBat.strikeRate})${matchedBat.out ? `, out (${matchedBat.dismissal})` : ', not out'}.`;
+    return {
+      answer: `${matchedBat.name}: ${matchedBat.runs} runs (${matchedBat.balls} balls, ${matchedBat.fours}x4, ${matchedBat.sixes}x6, SR ${matchedBat.strikeRate})${matchedBat.out ? `, out (${matchedBat.dismissal})` : ', not out'}.`,
+      source: ballRangeSource,
+      followUps: defaultFollowUps,
+    };
   }
   const matchedBowl = allBowlers.find((b) => lower.includes(b.name.toLowerCase()));
   if (matchedBowl) {
-    return `${matchedBowl.name}: ${matchedBowl.overs} overs, ${matchedBowl.runsConceded} runs conceded, ${matchedBowl.wickets} wicket(s), economy ${matchedBowl.economy}.`;
+    return {
+      answer: `${matchedBowl.name}: ${matchedBowl.overs} overs, ${matchedBowl.runsConceded} runs conceded, ${matchedBowl.wickets} wicket(s), economy ${matchedBowl.economy}.`,
+      source: ballRangeSource,
+      followUps: defaultFollowUps,
+    };
   }
 
-  return "I can only answer questions using the stored ball-by-ball data for this match (scores, run rates, batsmen, bowlers, boundaries, and targets). That specific detail isn't in the match records.";
+  return {
+    answer:
+      "I can only answer questions using the stored ball-by-ball data for this match (scores, run rates, batsmen, bowlers, boundaries, and targets). That specific detail isn't in the match records.",
+    source: ballRangeSource,
+    followUps: defaultFollowUps,
+  };
 }

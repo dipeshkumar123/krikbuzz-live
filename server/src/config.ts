@@ -38,5 +38,9 @@ export const config = {
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean),
+  vapidPublicKey: process.env.VAPID_PUBLIC_KEY || '',
+  vapidPrivateKey: process.env.VAPID_PRIVATE_KEY || '',
+  vapidSubject: process.env.VAPID_SUBJECT || 'mailto:alerts@krikbuzz.live',
+  publicUrl: process.env.PUBLIC_URL || 'https://krikbuzz-live-dipesh.fly.dev',
   clientDistPath: path.resolve(__dirname, '../../client/dist'),
 };
