@@ -1,4 +1,4 @@
-import express from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import cors from 'cors';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -18,6 +18,7 @@ import {
   fetchRealLiveMatches,
   fetchRealMatchDetail,
 } from './liveFeed.js';
+import { RateLimiter } from './rateLimit.js';
 import { config } from './config.js';
 import type { WsHub } from './wsHub.js';
 import type { MatchSimulator } from './simulator.js';
@@ -25,62 +26,171 @@ import type { PredictionBucket } from './types.js';
 
 const VALID_BUCKETS = new Set<PredictionBucket>(['0-5', '6-10', '11+']);
 
+function asyncHandler(
+  fn: (req: AuthRequest, res: Response, next: NextFunction) => Promise<void>
+) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    Promise.resolve(fn(req as AuthRequest, res, next)).catch(next);
+  };
+}
+
 export function createApp(db: DatabaseSync, hub?: WsHub, simulator?: MatchSimulator) {
   const app = express();
-  app.use(cors());
-  app.use(express.json());
+  app.set('trust proxy', 1);
 
-  // Sliding window rate limiter for chat: 5 messages per 10 seconds per user
-  const chatTimestamps = new Map<string, number[]>();
-
-  // Health
-  app.get('/api/health', (_req, res) => {
-    res.json({ status: 'ok' });
+  // Security headers
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'geolocation=(), camera=()');
+    next();
   });
 
-  // Real-time live cricket + world sports scores (fetched live from ESPNcricinfo & ESPN, not stored in DB)
-  app.get('/api/live-scores', async (req, res) => {
-    const force = req.query.refresh === '1';
-    const [cricketData, otherSports] = await Promise.all([
-      fetchRealLiveMatches(force),
-      fetchOtherSportsMatches(force),
-    ]);
+  // Restricted CORS
+  app.use(
+    cors({
+      origin: (origin, callback) => {
+        if (!origin) return callback(null, true);
+        if (config.corsOrigins.length > 0) {
+          return callback(null, config.corsOrigins.includes(origin));
+        }
+        if (
+          origin.startsWith('http://localhost:') ||
+          origin.startsWith('http://127.0.0.1:')
+        ) {
+          return callback(null, true);
+        }
+        return callback(null, false);
+      },
+    })
+  );
+
+  app.use(express.json({ limit: '64kb' }));
+
+  const limiter = new RateLimiter(() => hub?.getRedisClient() || null);
+  const metrics = {
+    startedAt: new Date().toISOString(),
+    requestsTotal: 0,
+    errorsTotal: 0,
+  };
+
+  // Request logging + basic metrics
+  app.use((req, res, next) => {
+    metrics.requestsTotal += 1;
+    const start = Date.now();
+    res.on('finish', () => {
+      if (res.statusCode >= 500) metrics.errorsTotal += 1;
+      if (config.nodeEnv !== 'test') {
+        const ms = Date.now() - start;
+        console.log(`${req.method} ${req.originalUrl} ${res.statusCode} ${ms}ms`);
+      }
+    });
+    next();
+  });
+
+  // Health (verifies DB connectivity while keeping exact { status: "ok" } contract)
+  app.get('/api/health', (_req, res) => {
+    try {
+      db.prepare('SELECT 1').get();
+      res.json({ status: 'ok' });
+    } catch {
+      res.status(503).json({ status: 'error' });
+    }
+  });
+
+  app.get('/api/metrics', (_req, res) => {
+    let dbOk = false;
+    try {
+      db.prepare('SELECT 1').get();
+      dbOk = true;
+    } catch {
+      dbOk = false;
+    }
     res.json({
-      ...cricketData,
-      matches: [...cricketData.matches, ...otherSports],
-      source: 'ESPNcricinfo & ESPN Live',
+      status: dbOk ? 'ok' : 'degraded',
+      db: dbOk ? 'connected' : 'error',
+      redis: config.redisUrl ? (hub?.isRedisConnected() ? 'connected' : 'reconnecting') : 'disabled',
+      wsClients: hub?.getClientCount() || 0,
+      requestsTotal: metrics.requestsTotal,
+      errorsTotal: metrics.errorsTotal,
+      uptimeSec: Math.floor(process.uptime()),
+      startedAt: metrics.startedAt,
     });
   });
 
-  app.get('/api/live-scores/:id', async (req, res) => {
-    const detail = await fetchRealMatchDetail(String(req.params.id));
-    if (!detail) {
-      res.status(404).json({ error: 'Live match details not available' });
-      return;
-    }
-    res.json({ detail });
-  });
+  // Real-time live cricket + world sports scores
+  app.get(
+    '/api/live-scores',
+    asyncHandler(async (req, res) => {
+      const force = req.query.refresh === '1';
+      if (force) {
+        const rl = await limiter.consume(`refresh:${req.ip}`, 4, 60_000);
+        if (!rl.allowed) {
+          res.status(429).json({ error: 'Too many forced refreshes; please wait a moment' });
+          return;
+        }
+      }
+      const [cricketData, otherSports] = await Promise.all([
+        fetchRealLiveMatches(force),
+        fetchOtherSportsMatches(force),
+      ]);
+      res.json({
+        ...cricketData,
+        matches: [...cricketData.matches, ...otherSports],
+        source: 'ESPNcricinfo & ESPN Live',
+      });
+    })
+  );
+
+  app.get(
+    '/api/live-scores/:id',
+    asyncHandler(async (req, res) => {
+      const detail = await fetchRealMatchDetail(String(req.params.id));
+      if (!detail) {
+        res.status(404).json({ error: 'Live match details not available' });
+        return;
+      }
+      res.json({ detail });
+    })
+  );
 
   // Auth
-  app.post('/api/auth/signup', (req, res) => {
-    const { email, password, name } = req.body || {};
-    const result = signupUser(db, email || '', password || '', name || '');
-    if ('error' in result) {
-      res.status(result.status).json({ error: result.error });
-      return;
-    }
-    res.status(201).json(result);
-  });
+  app.post(
+    '/api/auth/signup',
+    asyncHandler(async (req, res) => {
+      const rl = await limiter.consume(`auth:${req.ip}`, 20, 60_000);
+      if (!rl.allowed) {
+        res.status(429).json({ error: 'Too many auth attempts; try again later' });
+        return;
+      }
+      const { email, password, name } = req.body || {};
+      const result = await signupUser(db, String(email || ''), String(password || ''), String(name || ''));
+      if ('error' in result) {
+        res.status(result.status).json({ error: result.error });
+        return;
+      }
+      res.status(201).json(result);
+    })
+  );
 
-  app.post('/api/auth/login', (req, res) => {
-    const { email, password } = req.body || {};
-    const result = loginUser(db, email || '', password || '');
-    if ('error' in result) {
-      res.status(result.status).json({ error: result.error });
-      return;
-    }
-    res.json(result);
-  });
+  app.post(
+    '/api/auth/login',
+    asyncHandler(async (req, res) => {
+      const rl = await limiter.consume(`auth:${req.ip}`, 20, 60_000);
+      if (!rl.allowed) {
+        res.status(429).json({ error: 'Too many login attempts; try again later' });
+        return;
+      }
+      const { email, password } = req.body || {};
+      const result = await loginUser(db, String(email || ''), String(password || ''));
+      if ('error' in result) {
+        res.status(result.status).json({ error: result.error });
+        return;
+      }
+      res.json(result);
+    })
+  );
 
   app.get('/api/auth/me', requireAuth, (req: AuthRequest, res) => {
     res.json({ user: req.user });
@@ -137,10 +247,10 @@ export function createApp(db: DatabaseSync, hub?: WsHub, simulator?: MatchSimula
     res.json({ balls });
   });
 
-  // Predictions
+  // Predictions (scoped by match.cycle so cycle 2+ resets cleanly)
   app.post('/api/matches/:id/predictions', requireAuth, (req: AuthRequest, res) => {
     const matchId = String(req.params.id);
-    const match = getMatchInfo(db, matchId);
+    const match = getMatchInfo(db, matchId, true);
     if (!match) {
       res.status(404).json({ error: 'Match not found' });
       return;
@@ -163,7 +273,6 @@ export function createApp(db: DatabaseSync, hub?: WsHub, simulator?: MatchSimula
       return;
     }
 
-    // Lock if over has already started or innings already passed
     if (innNum < match.currentInnings) {
       res.status(409).json({ error: 'Predictions locked: innings already completed' });
       return;
@@ -171,9 +280,9 @@ export function createApp(db: DatabaseSync, hub?: WsHub, simulator?: MatchSimula
     if (innNum === match.currentInnings) {
       const existingBallInOver = db
         .prepare(
-          'SELECT 1 FROM balls WHERE match_id = ? AND innings = ? AND over_num = ? LIMIT 1'
+          'SELECT 1 FROM balls WHERE match_id = ? AND cycle = ? AND innings = ? AND over_num = ? LIMIT 1'
         )
-        .get(matchId, innNum, overNum);
+        .get(matchId, match.cycle, innNum, overNum);
       if (existingBallInOver || overNum < match.scorecard.currentOver) {
         res.status(409).json({ error: `Predictions locked: over ${overNum} has already started` });
         return;
@@ -183,9 +292,9 @@ export function createApp(db: DatabaseSync, hub?: WsHub, simulator?: MatchSimula
     const userId = req.user!.id;
     const duplicate = db
       .prepare(
-        'SELECT id FROM predictions WHERE match_id = ? AND user_id = ? AND innings = ? AND over_num = ?'
+        'SELECT id FROM predictions WHERE match_id = ? AND user_id = ? AND cycle = ? AND innings = ? AND over_num = ?'
       )
-      .get(matchId, userId, innNum, overNum);
+      .get(matchId, userId, match.cycle, innNum, overNum);
     if (duplicate) {
       res.status(409).json({ error: 'You already submitted a prediction for this over' });
       return;
@@ -194,15 +303,16 @@ export function createApp(db: DatabaseSync, hub?: WsHub, simulator?: MatchSimula
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
     db.prepare(`
-      INSERT INTO predictions (id, match_id, user_id, innings, over_num, bucket, points_awarded, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, NULL, ?)
-    `).run(id, matchId, userId, innNum, overNum, bucket, now);
+      INSERT INTO predictions (id, match_id, user_id, cycle, innings, over_num, bucket, points_awarded, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)
+    `).run(id, matchId, userId, match.cycle, innNum, overNum, bucket, now);
 
     res.status(201).json({
       prediction: {
         id,
         matchId,
         userId,
+        cycle: match.cycle,
         innings: innNum,
         over: overNum,
         bucket,
@@ -214,16 +324,19 @@ export function createApp(db: DatabaseSync, hub?: WsHub, simulator?: MatchSimula
 
   app.get('/api/matches/:id/predictions', requireAuth, (req: AuthRequest, res) => {
     const matchId = String(req.params.id);
+    const match = getMatchInfo(db, matchId);
+    const cycle = match?.cycle || 1;
     const rows = db
       .prepare(
-        'SELECT id, match_id, innings, over_num, bucket, points_awarded, created_at FROM predictions WHERE match_id = ? AND user_id = ? ORDER BY innings DESC, over_num DESC'
+        'SELECT id, match_id, cycle, innings, over_num, bucket, points_awarded, created_at FROM predictions WHERE match_id = ? AND user_id = ? AND cycle = ? ORDER BY innings DESC, over_num DESC'
       )
-      .all(matchId, req.user!.id) as Record<string, unknown>[];
+      .all(matchId, req.user!.id, cycle) as Record<string, unknown>[];
 
     res.json({
       predictions: rows.map((r) => ({
         id: r.id,
         matchId: r.match_id,
+        cycle: Number(r.cycle),
         innings: Number(r.innings),
         over: Number(r.over_num),
         bucket: r.bucket,
@@ -233,9 +346,9 @@ export function createApp(db: DatabaseSync, hub?: WsHub, simulator?: MatchSimula
     });
   });
 
-  // Leaderboard
+  // Leaderboard (scoped to current match cycle)
   app.get('/api/matches/:id/leaderboard', (req, res) => {
-    const match = db.prepare('SELECT id FROM matches WHERE id = ?').get(req.params.id);
+    const match = getMatchInfo(db, req.params.id);
     if (!match) {
       res.status(404).json({ error: 'Match not found' });
       return;
@@ -251,12 +364,12 @@ export function createApp(db: DatabaseSync, hub?: WsHub, simulator?: MatchSimula
         SUM(CASE WHEN p.points_awarded = 10 THEN 1 ELSE 0 END) AS exact_hits
       FROM predictions p
       JOIN users u ON u.id = p.user_id
-      WHERE p.match_id = ?
+      WHERE p.match_id = ? AND p.cycle = ?
       GROUP BY u.id, u.name
       ORDER BY points DESC, exact_hits DESC, predictions_count ASC
       LIMIT 50
     `)
-      .all(req.params.id) as Record<string, unknown>[];
+      .all(req.params.id, match.cycle) as Record<string, unknown>[];
 
     res.json({
       leaderboard: rows.map((r, idx) => ({
@@ -291,77 +404,96 @@ export function createApp(db: DatabaseSync, hub?: WsHub, simulator?: MatchSimula
     });
   });
 
-  app.post('/api/matches/:id/chat', requireAuth, async (req: AuthRequest, res) => {
-    const matchId = String(req.params.id);
-    const match = db.prepare('SELECT id FROM matches WHERE id = ?').get(matchId);
-    if (!match) {
-      res.status(404).json({ error: 'Match not found' });
-      return;
-    }
+  app.post(
+    '/api/matches/:id/chat',
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      const matchId = String(req.params.id);
+      const match = db.prepare('SELECT id FROM matches WHERE id = ?').get(matchId);
+      if (!match) {
+        res.status(404).json({ error: 'Match not found' });
+        return;
+      }
 
-    const userId = req.user!.id;
-    const nowMs = Date.now();
-    const windowMs = 10_000;
-    const recent = (chatTimestamps.get(userId) || []).filter((ts) => nowMs - ts < windowMs);
-    if (recent.length >= 5) {
-      chatTimestamps.set(userId, recent);
-      res.status(429).json({ error: 'Rate limit exceeded: max 5 messages per 10 seconds' });
-      return;
-    }
+      const userId = req.user!.id;
+      // Count EVERY chat attempt (including blocked messages) toward the 5/10s limit
+      const rl = await limiter.consume(`chat:${userId}`, 5, 10_000);
+      if (!rl.allowed) {
+        res.status(429).json({ error: 'Rate limit exceeded: max 5 messages per 10 seconds' });
+        return;
+      }
 
-    const text = String(req.body?.text || '').trim();
-    const mod = await moderateChatText(text);
-    if (!mod.allowed) {
-      res.status(422).json({ error: mod.reason || 'Message blocked by moderation' });
-      return;
-    }
+      const text = String(req.body?.text || '').trim();
+      const mod = await moderateChatText(text);
+      if (!mod.allowed) {
+        res.status(422).json({ error: mod.reason || 'Message blocked by moderation' });
+        return;
+      }
 
-    recent.push(nowMs);
-    chatTimestamps.set(userId, recent);
+      const msg = {
+        id: crypto.randomUUID(),
+        matchId,
+        userId,
+        userName: req.user!.name,
+        userRole: req.user!.role,
+        text,
+        createdAt: new Date().toISOString(),
+      };
 
-    const msg = {
-      id: crypto.randomUUID(),
-      matchId,
-      userId,
-      userName: req.user!.name,
-      userRole: req.user!.role,
-      text,
-      createdAt: new Date().toISOString(),
-    };
+      db.prepare(`
+        INSERT INTO chat_messages (id, match_id, user_id, user_name, user_role, text, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).run(msg.id, msg.matchId, msg.userId, msg.userName, msg.userRole, msg.text, msg.createdAt);
 
-    db.prepare(`
-      INSERT INTO chat_messages (id, match_id, user_id, user_name, user_role, text, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(msg.id, msg.matchId, msg.userId, msg.userName, msg.userRole, msg.text, msg.createdAt);
+      hub?.publish({ type: 'chat', matchId, data: msg });
+      res.status(201).json({ message: msg });
+    })
+  );
 
-    hub?.publish({ type: 'chat', matchId, data: msg });
-    res.status(201).json({ message: msg });
-  });
+  // Ask the match (AI Q&A) with rate limit & input cap
+  app.post(
+    '/api/matches/:id/ask',
+    asyncHandler(async (req, res) => {
+      const matchId = String(req.params.id);
+      const match = db.prepare('SELECT id FROM matches WHERE id = ?').get(matchId);
+      if (!match) {
+        res.status(404).json({ error: 'Match not found' });
+        return;
+      }
 
-  // Ask the match (AI Q&A)
-  app.post('/api/matches/:id/ask', async (req, res) => {
-    const matchId = String(req.params.id);
-    const match = db.prepare('SELECT id FROM matches WHERE id = ?').get(matchId);
-    if (!match) {
-      res.status(404).json({ error: 'Match not found' });
-      return;
-    }
-    const question = String(req.body?.question || '').trim();
-    const selectedMatchTitle = req.body?.selectedMatchTitle
-      ? String(req.body.selectedMatchTitle)
-      : undefined;
-    const selectedMatchId = req.body?.selectedMatchId
-      ? String(req.body.selectedMatchId)
-      : undefined;
-    const answer = await answerMatchQuestion(
-      db,
-      matchId,
-      question,
-      selectedMatchTitle,
-      selectedMatchId
-    );
-    res.json({ answer });
-  });
+      const rl = await limiter.consume(`ask:${req.ip}`, 15, 60_000);
+      if (!rl.allowed) {
+        res.status(429).json({ error: 'Too many Ask AI requests; please wait a moment' });
+        return;
+      }
+
+      const question = String(req.body?.question || '').trim();
+      if (!question) {
+        res.status(400).json({ error: 'Question is required' });
+        return;
+      }
+      if (question.length > 300) {
+        res.status(400).json({ error: 'Question exceeds 300 character limit' });
+        return;
+      }
+
+      const selectedMatchTitle = req.body?.selectedMatchTitle
+        ? String(req.body.selectedMatchTitle).slice(0, 120)
+        : undefined;
+      const selectedMatchId = req.body?.selectedMatchId
+        ? String(req.body.selectedMatchId).slice(0, 40)
+        : undefined;
+
+      const answer = await answerMatchQuestion(
+        db,
+        matchId,
+        question,
+        selectedMatchTitle,
+        selectedMatchId
+      );
+      res.json({ answer });
+    })
+  );
 
   // Admin simulate endpoint
   app.post('/api/matches/:id/simulate', requireAuth, requireAdmin, (req, res) => {
@@ -379,6 +511,11 @@ export function createApp(db: DatabaseSync, hub?: WsHub, simulator?: MatchSimula
     res.status(201).json({ ball });
   });
 
+  // JSON 404 for unknown /api routes
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found' });
+  });
+
   // Serve static frontend in production if built
   if (fs.existsSync(config.clientDistPath)) {
     app.use(express.static(config.clientDistPath));
@@ -390,6 +527,14 @@ export function createApp(db: DatabaseSync, hub?: WsHub, simulator?: MatchSimula
       res.sendFile(path.join(config.clientDistPath, 'index.html'));
     });
   }
+
+  // Global JSON error handler
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    console.error('[API Error]', err);
+    if (!res.headersSent) {
+      res.status(500).json({ error: 'Internal server error' });
+    }
+  });
 
   return app;
 }

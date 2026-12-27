@@ -4,6 +4,7 @@ export interface BallRecord {
   id?: number;
   matchId: string;
   seq: number;
+  cycle: number;
   innings: number;
   over: number;
   ballInOver: number;

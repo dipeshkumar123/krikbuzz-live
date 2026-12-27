@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { X } from 'lucide-react';
 import { apiFetch } from '../api.ts';
 import type { User } from '../types.ts';
@@ -15,6 +15,24 @@ export function AuthModal({ onClose, onSuccess }: AuthModalProps) {
   const [name, setName] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+
+  const emailInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    const previouslyFocused = document.activeElement as HTMLElement | null;
+    emailInputRef.current?.focus();
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      previouslyFocused?.focus();
+    };
+  }, [onClose]);
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -42,6 +60,9 @@ export function AuthModal({ onClose, onSuccess }: AuthModalProps) {
       role="dialog"
       aria-modal="true"
       aria-labelledby="auth-modal-title"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
     >
       <div className="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-2xl">
         <div className="mb-4 flex items-center justify-between">
@@ -86,7 +107,10 @@ export function AuthModal({ onClose, onSuccess }: AuthModalProps) {
         </div>
 
         {error && (
-          <div role="alert" className="mb-4 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-300">
+          <div
+            role="alert"
+            className="mb-4 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-300"
+          >
             {error}
           </div>
         )}
@@ -113,17 +137,21 @@ export function AuthModal({ onClose, onSuccess }: AuthModalProps) {
               Email
             </label>
             <input
+              ref={emailInputRef}
               id="auth-email"
               type="email"
               required
               value={email}
               onChange={(e) => setEmail(e.target.value)}
-              placeholder="fan@krikbuzz.live"
+              placeholder="fan@example.com"
               className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-emerald-500 focus:outline-none"
             />
           </div>
           <div>
-            <label htmlFor="auth-password" className="mb-1 block text-xs font-medium text-slate-400">
+            <label
+              htmlFor="auth-password"
+              className="mb-1 block text-xs font-medium text-slate-400"
+            >
               Password
             </label>
             <input
@@ -147,9 +175,9 @@ export function AuthModal({ onClose, onSuccess }: AuthModalProps) {
           </button>
         </form>
 
-        {mode === 'login' && (
+        {import.meta.env.DEV && mode === 'login' && (
           <div className="mt-4 rounded-xl border border-slate-800 bg-slate-950/70 p-3 text-xs text-slate-400">
-            <p className="mb-1.5 font-medium text-slate-300">Quick demo logins:</p>
+            <p className="mb-1.5 font-medium text-slate-300">Dev quick logins:</p>
             <div className="flex flex-wrap gap-2">
               <button
                 type="button"

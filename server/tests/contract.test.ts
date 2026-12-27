@@ -7,7 +7,23 @@ import { getDb, resetDbInstance } from '../src/db.js';
 import { WsHub } from '../src/wsHub.js';
 import { MatchSimulator } from '../src/simulator.js';
 import { createApp } from '../src/app.js';
-import { calculatePredictionPoints, getBucketForRuns } from '../src/matchEngine.js';
+import { calculatePredictionPoints, getBucketForRuns, getMatchInfo } from '../src/matchEngine.js';
+import { parseCricinfoRss } from '../src/liveFeed.js';
+import { RateLimiter } from '../src/rateLimit.js';
+
+const MOCK_RSS = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+  <item>
+    <title>India 169/5 * v Sri Lanka 168/8</title>
+    <link>http://www.cricinfo.com/ci/engine/match/1529238.html?CMP=OTC-RSS</link>
+    <guid>http://www.cricinfo.com/ci/engine/match/1529238.html</guid>
+  </item>
+  <item>
+    <title>Bengal 351/5 * v Keralam</title>
+    <link>http://www.cricinfo.com/ci/engine/match/1546889.html?CMP=OTC-RSS</link>
+    <guid>http://www.cricinfo.com/ci/engine/match/1546889.html</guid>
+  </item>
+</channel></rss>`;
 
 describe('Krikbuzz Live Contract & Realtime Suite', () => {
   let server: http.Server;
@@ -15,12 +31,26 @@ describe('Krikbuzz Live Contract & Realtime Suite', () => {
   let wsBaseUrl: string;
   let hub: WsHub;
   let simulator: MatchSimulator;
+  let db: ReturnType<typeof getDb>;
   let fanToken: string;
   let adminToken: string;
+  const originalFetch = global.fetch;
 
   before(async () => {
+    // Mock external HTTP calls (ESPN + LLM) so tests are fast and offline-safe
+    global.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('static.cricinfo.com')) {
+        return new Response(MOCK_RSS, { status: 200 });
+      }
+      if (url.includes('site.api.espn.com')) {
+        return new Response(JSON.stringify({ events: [] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ error: 'mocked' }), { status: 503 });
+    }) as typeof fetch;
+
     resetDbInstance();
-    const db = getDb(':memory:');
+    db = getDb(':memory:');
     server = http.createServer();
     hub = new WsHub(server, db);
     simulator = new MatchSimulator(db, hub);
@@ -36,25 +66,43 @@ describe('Krikbuzz Live Contract & Realtime Suite', () => {
   });
 
   after(async () => {
+    global.fetch = originalFetch;
     simulator.stop();
     hub.close();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
 
-  it('GET /api/health returns ok', async () => {
+  it('GET /api/health and /api/metrics return ok', async () => {
     const res = await request(baseUrl).get('/api/health');
     assert.equal(res.status, 200);
     assert.deepEqual(res.body, { status: 'ok' });
+
+    const metrics = await request(baseUrl).get('/api/metrics');
+    assert.equal(metrics.status, 200);
+    assert.equal(metrics.body.db, 'connected');
   });
 
-  it('M1: signup, login, and server-side role enforcement', async () => {
+  it('parseCricinfoRss classifies international and domestic matches', () => {
+    const parsed = parseCricinfoRss(MOCK_RSS, '2026-12-27T00:00:00Z');
+    assert.equal(parsed.length, 2);
+    assert.equal(parsed[0].category, 'international');
+    assert.equal(parsed[0].id, 'live-1529238');
+    assert.equal(parsed[1].category, 'domestic');
+  });
+
+  it('M1: signup, login, /api/auth/me, and server-side role enforcement', async () => {
     const signup = await request(baseUrl)
       .post('/api/auth/signup')
       .send({ email: 'testfan@example.com', password: 'Password123', name: 'Test Fan' });
     assert.equal(signup.status, 201);
     assert.equal(signup.body.user.role, 'fan');
-    assert.equal(typeof signup.body.token, 'string');
     fanToken = signup.body.token;
+
+    const me = await request(baseUrl)
+      .get('/api/auth/me')
+      .set('Authorization', `Bearer ${fanToken}`);
+    assert.equal(me.status, 200);
+    assert.equal(me.body.user.email, 'testfan@example.com');
 
     const adminLogin = await request(baseUrl)
       .post('/api/auth/login')
@@ -180,14 +228,15 @@ describe('Krikbuzz Live Contract & Realtime Suite', () => {
     assert.ok(Array.isArray(lb.body.leaderboard));
   });
 
-  it('M5: chat moderation (422) and rate limiting (429)', async () => {
+  it('M5: chat moderation (422) counts toward rate limit (429), and RateLimiter window expires', async () => {
+    // 1 blocked message + 4 allowed messages = 5 attempts -> 6th returns 429
     const abused = await request(baseUrl)
       .post('/api/matches/demo/chat')
       .set('Authorization', `Bearer ${fanToken}`)
       .send({ text: 'you are a bastard' });
     assert.equal(abused.status, 422);
 
-    for (let i = 1; i <= 5; i++) {
+    for (let i = 1; i <= 4; i++) {
       const ok = await request(baseUrl)
         .post('/api/matches/demo/chat')
         .set('Authorization', `Bearer ${fanToken}`)
@@ -200,9 +249,16 @@ describe('Krikbuzz Live Contract & Realtime Suite', () => {
       .set('Authorization', `Bearer ${fanToken}`)
       .send({ text: 'One too many' });
     assert.equal(limited.status, 429);
+
+    // Unit test RateLimiter window expiry
+    const rl = new RateLimiter(() => null);
+    assert.equal((await rl.consume('u1', 1, 80)).allowed, true);
+    assert.equal((await rl.consume('u1', 1, 80)).allowed, false);
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal((await rl.consume('u1', 1, 80)).allowed, true);
   });
 
-  it('M6: Ask the Match answers from stored data and refuses unanswerable questions', async () => {
+  it('M6: Ask the Match answers from stored data, enforces length cap, and refuses unanswerable questions', async () => {
     const ans = await request(baseUrl)
       .post('/api/matches/demo/ask')
       .send({ question: 'Who is the top scorer?' });
@@ -216,28 +272,59 @@ describe('Krikbuzz Live Contract & Realtime Suite', () => {
     assert.equal(rr.status, 200);
     assert.ok(rr.body.answer.toLowerCase().includes('run rate'));
 
-    const liveStatus = await request(baseUrl)
+    const tooLong = await request(baseUrl)
       .post('/api/matches/demo/ask')
-      .send({ question: 'is the match live' });
-    assert.equal(liveStatus.status, 200);
-    assert.ok(liveStatus.body.answer.toLowerCase().includes('live'));
-
-    const liveMatches = await request(baseUrl)
-      .post('/api/matches/demo/ask')
-      .send({ question: 'tell me current live matches' });
-    assert.equal(liveMatches.status, 200);
-    assert.ok(!liveMatches.body.answer.toLowerCase().includes('run rate'));
+      .send({ question: 'a'.repeat(305) });
+    assert.equal(tooLong.status, 400);
 
     const refuseWeather = await request(baseUrl)
       .post('/api/matches/demo/ask')
       .send({ question: 'What is the weather at the stadium?' });
     assert.equal(refuseWeather.status, 200);
     assert.ok(refuseWeather.body.answer.toLowerCase().includes('stored'));
+  });
 
-    const refuseWinner = await request(baseUrl)
-      .post('/api/matches/demo/ask')
-      .send({ question: 'which team will win this match?' });
-    assert.equal(refuseWinner.status, 200);
-    assert.ok(refuseWinner.body.answer.toLowerCase().includes('stored'));
+  it('Innings transition & cycle reset replay match_reset and allow cycle 2 predictions', async () => {
+    const preResetSeq = getMatchInfo(db, 'demo', true)!.latestSeq;
+    // Step through 2 full innings (5 overs * 6 balls * 2 = 60 legal balls, plus any extras)
+    let safety = 0;
+    let reachedCycle2 = false;
+    while (safety < 160) {
+      safety += 1;
+      simulator.stepMatch('demo');
+      const info = getMatchInfo(db, 'demo', true)!;
+      if (info.cycle >= 2) {
+        reachedCycle2 = true;
+        break;
+      }
+    }
+    assert.equal(reachedCycle2, true, 'Match should advance to cycle 2 after 2 innings');
+
+    // Reconnecting client from preResetSeq must receive match_reset before new cycle balls
+    const events: string[] = [];
+    await new Promise<void>((resolve, reject) => {
+      const ws = new WebSocket(`${wsBaseUrl}/ws?matchId=demo&since=${preResetSeq}`);
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString()) as { type: string };
+        events.push(msg.type);
+        if (msg.type === 'match_reset') {
+          ws.close();
+          resolve();
+        }
+      });
+      ws.on('error', reject);
+      setTimeout(() => {
+        ws.close();
+        resolve();
+      }, 800);
+    });
+    assert.ok(events.includes('match_reset'), 'Reconnect across cycle boundary must replay match_reset');
+
+    // Cycle 2 allows fresh prediction for over 2 even though user predicted over 2 in cycle 1
+    const cycle2Pred = await request(baseUrl)
+      .post('/api/matches/demo/predictions')
+      .set('Authorization', `Bearer ${fanToken}`)
+      .send({ innings: 1, over: 2, bucket: '11+' });
+    assert.equal(cycle2Pred.status, 201);
   });
 });

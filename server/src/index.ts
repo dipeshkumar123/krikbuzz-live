@@ -1,6 +1,6 @@
 import http from 'node:http';
 import { config } from './config.js';
-import { getDb } from './db.js';
+import { getDb, resetDbInstance } from './db.js';
 import { WsHub } from './wsHub.js';
 import { MatchSimulator } from './simulator.js';
 import { createApp } from './app.js';
@@ -15,11 +15,24 @@ server.on('request', app);
 
 server.listen(config.port, () => {
   console.log(`Krikbuzz Live server listening on http://localhost:${config.port}`);
-  simulator.start(config.simulatorIntervalMs);
+  if (config.enableSimulator) {
+    simulator.start(config.simulatorIntervalMs);
+  }
 });
 
-process.on('SIGTERM', () => {
+function shutdown(signal: string) {
+  console.log(`Received ${signal}, shutting down gracefully...`);
   simulator.stop();
   hub.close();
-  server.close();
-});
+  server.close(() => {
+    resetDbInstance();
+    process.exit(0);
+  });
+  setTimeout(() => {
+    resetDbInstance();
+    process.exit(0);
+  }, 4000).unref();
+}
+
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));

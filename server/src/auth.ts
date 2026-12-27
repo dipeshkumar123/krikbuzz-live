@@ -73,12 +73,12 @@ export function requireAdmin(req: AuthRequest, res: Response, next: NextFunction
   next();
 }
 
-export function signupUser(
+export async function signupUser(
   db: DatabaseSync,
   email: string,
   password: string,
   name: string
-): { token: string; user: AuthUser } | { error: string; status: number } {
+): Promise<{ token: string; user: AuthUser } | { error: string; status: number }> {
   const normalizedEmail = email.trim().toLowerCase();
   if (!normalizedEmail || !normalizedEmail.includes('@')) {
     return { error: 'Valid email is required', status: 400 };
@@ -96,8 +96,8 @@ export function signupUser(
   }
 
   const id = crypto.randomUUID();
-  const passwordHash = bcrypt.hashSync(password, 10);
-  const role: UserRole = 'fan'; // Server enforces 'fan' role on public signup
+  const passwordHash = await bcrypt.hash(password, 10);
+  const role: UserRole = 'fan';
   const now = new Date().toISOString();
 
   db.prepare(`
@@ -109,11 +109,11 @@ export function signupUser(
   return { token: signToken(user), user };
 }
 
-export function loginUser(
+export async function loginUser(
   db: DatabaseSync,
   email: string,
   password: string
-): { token: string; user: AuthUser } | { error: string; status: number } {
+): Promise<{ token: string; user: AuthUser } | { error: string; status: number }> {
   const normalizedEmail = (email || '').trim().toLowerCase();
   if (!normalizedEmail || !password) {
     return { error: 'Email and password are required', status: 400 };
@@ -125,7 +125,7 @@ export function loginUser(
     | { id: string; email: string; password_hash: string; name: string; role: UserRole }
     | undefined;
 
-  if (!row || !bcrypt.compareSync(password, row.password_hash)) {
+  if (!row || !(await bcrypt.compare(password, row.password_hash))) {
     return { error: 'Invalid email or password', status: 401 };
   }
 

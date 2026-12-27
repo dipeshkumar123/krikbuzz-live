@@ -8,6 +8,16 @@ import type {
   PredictionBucket,
 } from './types.js';
 
+const matchInfoCache = new Map<string, { info: MatchInfo; cachedAt: number }>();
+
+export function invalidateMatchCache(matchId?: string): void {
+  if (matchId) {
+    matchInfoCache.delete(matchId);
+  } else {
+    matchInfoCache.clear();
+  }
+}
+
 export function formatOvers(legalBalls: number): string {
   const completedOvers = Math.floor(legalBalls / 6);
   const rem = legalBalls % 6;
@@ -26,6 +36,7 @@ export function rowToBall(row: Record<string, unknown>): BallRecord {
     id: Number(row.id),
     matchId: String(row.match_id),
     seq: Number(row.seq),
+    cycle: Number(row.cycle || 1),
     innings: Number(row.innings),
     over: Number(row.over_num),
     ballInOver: Number(row.ball_in_over),
@@ -54,6 +65,24 @@ export function getBallsSince(db: DatabaseSync, matchId: string, sinceSeq: numbe
     .prepare('SELECT * FROM balls WHERE match_id = ? AND seq > ? ORDER BY seq ASC')
     .all(matchId, sinceSeq) as Record<string, unknown>[];
   return rows.map(rowToBall);
+}
+
+export function getBallsForCycle(
+  db: DatabaseSync,
+  matchId: string,
+  cycle: number
+): BallRecord[] {
+  const rows = db
+    .prepare('SELECT * FROM balls WHERE match_id = ? AND cycle = ? ORDER BY seq ASC')
+    .all(matchId, cycle) as Record<string, unknown>[];
+  return rows.map(rowToBall);
+}
+
+export function getLastResetSeq(db: DatabaseSync, matchId: string): number {
+  const row = db
+    .prepare('SELECT COALESCE(last_reset_seq, 0) AS last_reset_seq FROM matches WHERE id = ?')
+    .get(matchId) as { last_reset_seq: number } | undefined;
+  return row ? Number(row.last_reset_seq) : 0;
 }
 
 export function getLatestSeq(db: DatabaseSync, matchId: string): number {
@@ -121,7 +150,6 @@ export function computeInningsScore(
 
     const bw = ensureBowler(ball.bowler);
     if (ball.isLegal) bw.legalBalls += 1;
-    // Byes and legbyes are not charged to bowler
     if (ball.extraType !== 'bye' && ball.extraType !== 'legbye') {
       bw.runsConceded += ball.runsOffBat + ball.extras;
     }
@@ -162,13 +190,21 @@ export function computeInningsScore(
   };
 }
 
-export function getMatchInfo(db: DatabaseSync, matchId: string): MatchInfo | null {
+export function getMatchInfo(db: DatabaseSync, matchId: string, skipCache = false): MatchInfo | null {
+  if (!skipCache) {
+    const cached = matchInfoCache.get(matchId);
+    if (cached && Date.now() - cached.cachedAt < 1500) {
+      return cached.info;
+    }
+  }
+
   const row = db.prepare('SELECT * FROM matches WHERE id = ?').get(matchId) as
     | Record<string, unknown>
     | undefined;
   if (!row) return null;
 
-  const balls = getBallsSince(db, matchId, 0);
+  const cycle = Number(row.cycle || 1);
+  const cycleBalls = getBallsForCycle(db, matchId, cycle);
   const currentInnings = Number(row.current_innings);
   const teamA = String(row.team_a);
   const teamB = String(row.team_b);
@@ -176,11 +212,13 @@ export function getMatchInfo(db: DatabaseSync, matchId: string): MatchInfo | nul
   const battingTeam = currentInnings === 1 ? teamA : teamB;
   const bowlingTeam = currentInnings === 1 ? teamB : teamA;
 
-  const scorecard = computeInningsScore(balls, currentInnings, battingTeam, bowlingTeam);
+  const scorecard = computeInningsScore(cycleBalls, currentInnings, battingTeam, bowlingTeam);
   const firstInnings =
-    currentInnings === 2 ? computeInningsScore(balls, 1, teamA, teamB) : undefined;
+    currentInnings === 2 ? computeInningsScore(cycleBalls, 1, teamA, teamB) : undefined;
 
-  return {
+  const latestSeq = getLatestSeq(db, matchId);
+
+  const info: MatchInfo = {
     id: String(row.id),
     title: String(row.title),
     teamA,
@@ -189,11 +227,14 @@ export function getMatchInfo(db: DatabaseSync, matchId: string): MatchInfo | nul
     currentInnings,
     maxOvers: Number(row.max_overs),
     targetRuns: row.target_runs !== null && row.target_runs !== undefined ? Number(row.target_runs) : null,
-    cycle: Number(row.cycle || 1),
-    latestSeq: balls.length > 0 ? balls[balls.length - 1].seq : 0,
+    cycle,
+    latestSeq,
     scorecard,
     firstInnings,
   };
+
+  matchInfoCache.set(matchId, { info, cachedAt: Date.now() });
+  return info;
 }
 
 export function getBucketForRuns(runs: number): PredictionBucket {
@@ -212,23 +253,24 @@ export function calculatePredictionPoints(predicted: PredictionBucket, actual: P
 export function scoreOverPredictions(
   db: DatabaseSync,
   matchId: string,
+  cycle: number,
   innings: number,
   overNum: number
 ): { actualRuns: number; actualBucket: PredictionBucket; scoredCount: number } {
   const sumRow = db
     .prepare(
-      'SELECT COALESCE(SUM(runs_off_bat + extras), 0) AS over_runs FROM balls WHERE match_id = ? AND innings = ? AND over_num = ?'
+      'SELECT COALESCE(SUM(runs_off_bat + extras), 0) AS over_runs FROM balls WHERE match_id = ? AND cycle = ? AND innings = ? AND over_num = ?'
     )
-    .get(matchId, innings, overNum) as { over_runs: number };
+    .get(matchId, cycle, innings, overNum) as { over_runs: number };
 
   const actualRuns = Number(sumRow.over_runs);
   const actualBucket = getBucketForRuns(actualRuns);
 
   const pending = db
     .prepare(
-      'SELECT id, bucket FROM predictions WHERE match_id = ? AND innings = ? AND over_num = ? AND points_awarded IS NULL'
+      'SELECT id, bucket FROM predictions WHERE match_id = ? AND cycle = ? AND innings = ? AND over_num = ? AND points_awarded IS NULL'
     )
-    .all(matchId, innings, overNum) as { id: string; bucket: PredictionBucket }[];
+    .all(matchId, cycle, innings, overNum) as { id: string; bucket: PredictionBucket }[];
 
   const updateStmt = db.prepare('UPDATE predictions SET points_awarded = ? WHERE id = ?');
   for (const pred of pending) {

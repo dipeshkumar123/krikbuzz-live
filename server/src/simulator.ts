@@ -5,6 +5,7 @@ import {
   calcRunRate,
   getLatestSeq,
   getMatchInfo,
+  invalidateMatchCache,
   scoreOverPredictions,
 } from './matchEngine.js';
 import {
@@ -13,7 +14,7 @@ import {
   generateInningsHighlights,
 } from './aiService.js';
 import type { WsHub } from './wsHub.js';
-import type { BallRecord } from './types.js';
+import type { BallRecord, InningsScore } from './types.js';
 
 const TEAM_A_PLAYERS = [
   'Rohit Sharma',
@@ -50,26 +51,49 @@ interface MatchSimState {
   bowlerIdx: number;
 }
 
+const LEADER_KEY = 'krikbuzz:sim:leader';
+
 export class MatchSimulator {
   private db: DatabaseSync;
   private hub: WsHub;
   private timer: NodeJS.Timeout | null = null;
   private states = new Map<string, MatchSimState>();
+  private transitioning = new Set<string>();
+  private instanceId = crypto.randomUUID();
 
   constructor(db: DatabaseSync, hub: WsHub) {
     this.db = db;
     this.hub = hub;
   }
 
+  private async tryAcquireLeaderLock(ttlMs: number): Promise<boolean> {
+    const redis = this.hub.getRedisClient();
+    if (!redis) return true; // Single-instance mode
+    try {
+      const current = await redis.get(LEADER_KEY);
+      if (current === this.instanceId) {
+        await redis.pexpire(LEADER_KEY, ttlMs);
+        return true;
+      }
+      const res = await redis.set(LEADER_KEY, this.instanceId, 'PX', ttlMs, 'NX');
+      return res === 'OK';
+    } catch {
+      return true;
+    }
+  }
+
   public start(intervalMs = 2500): void {
     if (this.timer) return;
-    // Emit an initial ball immediately if demo has 0 balls
-    const info = getMatchInfo(this.db, 'demo');
+    const info = getMatchInfo(this.db, 'demo', true);
     if (info && info.latestSeq === 0) {
-      this.stepMatch('demo');
+      void this.tryAcquireLeaderLock(Math.max(intervalMs * 2, 5000)).then((isLeader) => {
+        if (isLeader) this.stepMatch('demo');
+      });
     }
     this.timer = setInterval(() => {
-      this.stepMatch('demo');
+      void this.tryAcquireLeaderLock(Math.max(intervalMs * 2, 5000)).then((isLeader) => {
+        if (isLeader) this.stepMatch('demo');
+      });
     }, intervalMs);
   }
 
@@ -90,8 +114,9 @@ export class MatchSimulator {
   }
 
   public stepMatch(matchId: string): BallRecord | null {
-    const match = getMatchInfo(this.db, matchId);
-    if (!match) return null;
+    if (this.transitioning.has(matchId)) return null;
+    const match = getMatchInfo(this.db, matchId, true);
+    if (!match || match.status !== 'live') return null;
 
     const st = this.getState(matchId);
     const battingSquad = match.currentInnings === 1 ? TEAM_A_PLAYERS : TEAM_B_PLAYERS;
@@ -101,7 +126,6 @@ export class MatchSimulator {
     const currentOver = Math.floor(score.legalBalls / 6) + 1;
     const ballInOver = (score.legalBalls % 6) + 1;
 
-    // Pick outcome
     const roll = Math.random();
     let runsOffBat = 0;
     let extras = 0;
@@ -150,6 +174,7 @@ export class MatchSimulator {
     const baseBall: Omit<BallRecord, 'commentary'> = {
       matchId,
       seq: nextSeq,
+      cycle: match.cycle,
       innings: match.currentInnings,
       over: currentOver,
       ballInOver,
@@ -177,14 +202,15 @@ export class MatchSimulator {
     this.db
       .prepare(`
       INSERT INTO balls (
-        match_id, seq, innings, over_num, ball_in_over, batsman, non_striker, bowler,
+        match_id, seq, cycle, innings, over_num, ball_in_over, batsman, non_striker, bowler,
         runs_off_bat, extras, extra_type, is_legal, is_wicket, wicket_type, dismissed_player,
         total_runs, total_wickets, legal_balls, commentary, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `)
       .run(
         ball.matchId,
         ball.seq,
+        ball.cycle,
         ball.innings,
         ball.over,
         ball.ballInOver,
@@ -205,14 +231,13 @@ export class MatchSimulator {
         ball.createdAt
       );
 
-      this.db
-        .prepare('UPDATE matches SET last_seq = ? WHERE id = ?')
-        .run(ball.seq, matchId);
+    this.db.prepare('UPDATE matches SET last_seq = ? WHERE id = ?').run(ball.seq, matchId);
+    invalidateMatchCache(matchId);
 
-      // Broadcast ball immediately (never blocked by AI)
+    // Broadcast ball immediately (never blocked by AI)
     this.hub.publish({ type: 'ball', matchId, data: ball });
 
-    // Non-blocking AI commentary enrichment (only on wickets or every 6th ball to preserve Groq free-tier quota)
+    // Non-blocking AI commentary enrichment (throttled to wickets or every 6th ball)
     if (ball.isWicket || ball.seq % 6 === 0) {
       void generateAiBallCommentary(ball).then((aiLine) => {
         if (aiLine) {
@@ -237,13 +262,12 @@ export class MatchSimulator {
     // Check over completion (6th legal ball)
     const overCompleted = isLegal && newLegalBalls % 6 === 0;
     if (overCompleted) {
-      const scored = scoreOverPredictions(this.db, matchId, match.currentInnings, currentOver);
+      const scored = scoreOverPredictions(this.db, matchId, match.cycle, match.currentInnings, currentOver);
       this.hub.publish({
         type: 'over_scored',
         matchId,
         data: { innings: match.currentInnings, over: currentOver, ...scored },
       });
-      // Swap strike & rotate bowler
       const tmp = st.strikerIdx;
       st.strikerIdx = st.nonStrikerIdx;
       st.nonStrikerIdx = tmp;
@@ -257,94 +281,107 @@ export class MatchSimulator {
     const inningsEnded = newLegalBalls >= maxLegalBalls || newTotalWickets >= 10 || chasedTarget;
 
     if (inningsEnded) {
-      void this.handleInningsEnd(matchId, match.currentInnings, match.cycle);
+      this.transitionInningsSync(matchId, match.currentInnings, match.cycle, ball.seq);
     }
 
     return ball;
   }
 
-  private async handleInningsEnd(matchId: string, endedInnings: number, cycle: number): Promise<void> {
-    const updatedInfo = getMatchInfo(this.db, matchId);
-    if (!updatedInfo) return;
+  private transitionInningsSync(
+    matchId: string,
+    endedInnings: number,
+    cycle: number,
+    lastSeq: number
+  ): void {
+    this.transitioning.add(matchId);
+    const updatedInfo = getMatchInfo(this.db, matchId, true);
+    if (!updatedInfo) {
+      this.transitioning.delete(matchId);
+      return;
+    }
 
-    const score = updatedInfo.scorecard;
-    const highlights = await generateInningsHighlights(score);
-    const summaryId = crypto.randomUUID();
-    const now = new Date().toISOString();
+    const endedScore: InningsScore = updatedInfo.scorecard;
 
-    this.db
-      .prepare(`
-      INSERT INTO innings_summaries (
-        id, match_id, innings, cycle, batting_team, total_runs, total_wickets, overs, highlights_json, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `)
-      .run(
-        summaryId,
-        matchId,
-        endedInnings,
-        cycle,
-        score.battingTeam,
-        score.runs,
-        score.wickets,
-        score.overs,
-        JSON.stringify(highlights),
-        now
-      );
-
-    this.hub.publish({
-      type: 'innings_summary',
-      matchId,
-      data: {
-        id: summaryId,
-        innings: endedInnings,
-        cycle,
-        battingTeam: score.battingTeam,
-        totalRuns: score.runs,
-        totalWickets: score.wickets,
-        overs: score.overs,
-        highlights,
-      },
-    });
-
+    // Update match state synchronously FIRST so no extra balls can land in the finished innings
     if (endedInnings === 1) {
-      const target = score.runs + 1;
+      const target = endedScore.runs + 1;
       this.db
-        .prepare('UPDATE matches SET current_innings = 2, target_runs = ? WHERE id = ?')
+        .prepare("UPDATE matches SET status = 'innings_break', current_innings = 2, target_runs = ? WHERE id = ?")
         .run(target, matchId);
       this.states.set(matchId, { strikerIdx: 0, nonStrikerIdx: 1, nextBatIdx: 2, bowlerIdx: 10 });
+      invalidateMatchCache(matchId);
+      // Resume play synchronously on next tick after brief break status
+      this.db.prepare("UPDATE matches SET status = 'live' WHERE id = ?").run(matchId);
+      invalidateMatchCache(matchId);
     } else {
-      // Loop forever: start a fresh cycle while keeping seq monotonically increasing
       const nextCycle = cycle + 1;
       this.db
-        .prepare('UPDATE matches SET current_innings = 1, target_runs = NULL, cycle = ? WHERE id = ?')
-        .run(nextCycle, matchId);
-      // Clear current match's old cycle balls so scorecard starts fresh, while seq continues from MAX
-      // Actually, keeping a sentinel or simply deleting balls from older cycle?
-      // Wait: if we delete balls, getLatestSeq would drop to 0!
-      // Instead, let's keep the latest ball's seq or store seq in matches, OR simply:
-      // Let's check: if we delete balls, reconnecting clients with since=<seq> would miss nothing,
-      // and we can ensure nextSeq = Math.max(getLatestSeq, lastKnownSeq) + 1!
-      // Even cleaner: keep balls in DB and add a `cycle` filter, OR delete old cycle balls after recording last_seq.
-      // Let's add `last_seq`? No, keeping all balls in SQLite is tiny (60 balls per match!).
-      // Wait: if we keep old cycle balls, computeInningsScore should only count balls from the current cycle!
-      // Let's keep it super clean: reset demo match balls only if > 500 balls, or filter by cycle.
-      // Actually, deleting old cycle balls is fine IF getLatestSeq tracks a monotonic counter in memory/matches!
-      // Let's check: in demo, 2 innings * 5 overs = ~60 balls. Deleting old balls when cycle > 1:
-      // Wait: if a client reconnects with since=55 and we deleted balls 1..60, that's fine because cycle 2 starts at seq=61!
-      // Let's store `last_seq` in `matches`? Even simpler: let's just keep a monotonic `seqCounter` in `MatchSimulator` or `matches`?
-      // Actually, if we delete balls from `cycle` when starting `nextCycle`, we can store `seq_offset` or just NOT delete balls if we filter by `id > cycle_start_id`?
-      // Wait: `GET /api/matches/:id/balls?since=<seq>` returns balls after `seq`. Keeping the last 200 balls is tiny and zero risk.
-      // Let's just delete balls older than `seq - 120` only when `seq > 240`, AND filter `computeInningsScore` by latest cycle?
-      // For simplicity and 100% correctness: let's add `cycle` to `balls`? No, we already created `balls` without `cycle`.
-      // Let's just delete `balls` and `predictions` for `matchId` when starting a new cycle? No, if we delete `balls`, `MAX(seq)` becomes 0 unless we track `seq`.
-      // Easy fix: insert a `seq_tracker` or update `matches.target_runs`? No, let's just add `last_seq INTEGER NOT NULL DEFAULT 0` to `matches`!
-      this.db.prepare('DELETE FROM balls WHERE match_id = ?').run(matchId);
+        .prepare(
+          "UPDATE matches SET status = 'completed', current_innings = 1, target_runs = NULL, cycle = ?, last_reset_seq = ? WHERE id = ?"
+        )
+        .run(nextCycle, lastSeq, matchId);
+      this.db.prepare("UPDATE matches SET status = 'live' WHERE id = ?").run(matchId);
       this.states.set(matchId, { strikerIdx: 0, nonStrikerIdx: 1, nextBatIdx: 2, bowlerIdx: 10 });
+      invalidateMatchCache(matchId);
       this.hub.publish({
         type: 'match_reset',
         matchId,
         data: { cycle: nextCycle },
       });
+    }
+
+    this.transitioning.delete(matchId);
+
+    // Generate AI innings highlights asynchronously after state transition
+    void this.persistInningsHighlights(matchId, endedInnings, cycle, endedScore);
+  }
+
+  private async persistInningsHighlights(
+    matchId: string,
+    endedInnings: number,
+    cycle: number,
+    score: InningsScore
+  ): Promise<void> {
+    try {
+      const highlights = await generateInningsHighlights(score);
+      const summaryId = crypto.randomUUID();
+      const now = new Date().toISOString();
+
+      this.db
+        .prepare(`
+        INSERT INTO innings_summaries (
+          id, match_id, innings, cycle, batting_team, total_runs, total_wickets, overs, highlights_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+        .run(
+          summaryId,
+          matchId,
+          endedInnings,
+          cycle,
+          score.battingTeam,
+          score.runs,
+          score.wickets,
+          score.overs,
+          JSON.stringify(highlights),
+          now
+        );
+
+      this.hub.publish({
+        type: 'innings_summary',
+        matchId,
+        data: {
+          id: summaryId,
+          innings: endedInnings,
+          cycle,
+          battingTeam: score.battingTeam,
+          totalRuns: score.runs,
+          totalWickets: score.wickets,
+          overs: score.overs,
+          highlights,
+        },
+      });
+    } catch (err) {
+      console.error('[Simulator] Failed to persist innings highlights:', err);
     }
   }
 }

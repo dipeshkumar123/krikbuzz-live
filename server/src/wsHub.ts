@@ -4,7 +4,7 @@ import { URL } from 'node:url';
 import type { DatabaseSync } from 'node:sqlite';
 import { Redis } from 'ioredis';
 import { config } from './config.js';
-import { getBallsSince } from './matchEngine.js';
+import { getBallsSince, getLastResetSeq, getMatchInfo } from './matchEngine.js';
 import type { BallRecord } from './types.js';
 
 interface ClientState {
@@ -28,6 +28,7 @@ export class WsHub {
   private clients = new Set<ClientState>();
   private pub: Redis | null = null;
   private sub: Redis | null = null;
+  private redisReady = false;
   private db: DatabaseSync;
 
   constructor(server: HttpServer, db: DatabaseSync) {
@@ -37,6 +38,14 @@ export class WsHub {
     server.on('upgrade', (req, socket, head) => {
       socket.on('error', () => {});
       try {
+        if (config.corsOrigins.length > 0) {
+          const origin = req.headers.origin;
+          if (origin && !config.corsOrigins.includes(origin)) {
+            socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+            socket.destroy();
+            return;
+          }
+        }
         const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
         if (url.pathname !== '/ws') {
           socket.destroy();
@@ -57,25 +66,52 @@ export class WsHub {
 
   private initRedis(redisUrl: string): void {
     try {
-      this.pub = new Redis(redisUrl, { maxRetriesPerRequest: 3 });
-      this.sub = new Redis(redisUrl, { maxRetriesPerRequest: 3 });
-      this.sub.psubscribe('krikbuzz:match:*', (err) => {
-        if (err) console.error('Redis psubscribe error:', err);
+      const opts = {
+        maxRetriesPerRequest: 3,
+        retryStrategy: (times: number) => Math.min(times * 500, 5000),
+      };
+      this.pub = new Redis(redisUrl, opts);
+      this.sub = new Redis(redisUrl, opts);
+
+      this.pub.on('error', (err) => {
+        this.redisReady = false;
+        console.error('[Redis pub] error:', err.message);
       });
+      this.pub.on('ready', () => {
+        this.redisReady = true;
+      });
+      this.sub.on('error', (err) => {
+        console.error('[Redis sub] error:', err.message);
+      });
+      this.sub.on('ready', () => {
+        this.sub?.psubscribe('krikbuzz:match:*', (err) => {
+          if (err) console.error('[Redis] psubscribe error:', err.message);
+        });
+      });
+
       this.sub.on('pmessage', (_pattern, _channel, message) => {
         try {
           const event = JSON.parse(message) as HubEvent;
           this.deliverLocally(event);
         } catch (err) {
-          console.error('Redis message parse error:', err);
+          console.error('[Redis] message parse error:', err);
         }
       });
-      console.log('WsHub connected to Redis pub/sub for multi-instance scaling');
+      console.log('WsHub initialized Redis pub/sub');
     } catch (err) {
       console.error('Redis init failed, falling back to in-memory hub:', err);
       this.pub = null;
       this.sub = null;
+      this.redisReady = false;
     }
+  }
+
+  public getRedisClient(): Redis | null {
+    return this.redisReady ? this.pub : null;
+  }
+
+  public isRedisConnected(): boolean {
+    return Boolean(this.pub && this.redisReady);
   }
 
   private handleConnection(ws: WebSocket, url: URL): void {
@@ -99,8 +135,20 @@ export class WsHub {
       this.clients.delete(state);
     });
 
-    // Replay missed balls in order before switching to live delivery
     try {
+      // If a match cycle reset happened after the client's last seq, notify client first so it clears stale balls
+      const lastResetSeq = getLastResetSeq(this.db, matchId);
+      if (sinceSeq > 0 && lastResetSeq > sinceSeq && ws.readyState === WebSocket.OPEN) {
+        const info = getMatchInfo(this.db, matchId);
+        ws.send(
+          JSON.stringify({
+            type: 'match_reset',
+            matchId,
+            data: { cycle: info?.cycle || 1 },
+          })
+        );
+      }
+
       const missed = getBallsSince(this.db, matchId, sinceSeq);
       for (const ball of missed) {
         if (ws.readyState === WebSocket.OPEN && ball.seq > state.lastSentSeq) {
@@ -108,7 +156,6 @@ export class WsHub {
           state.lastSentSeq = ball.seq;
         }
       }
-      // Drain any live balls that arrived during replay
       state.liveBuffer.sort((a, b) => a.seq - b.seq);
       for (const ball of state.liveBuffer) {
         if (ws.readyState === WebSocket.OPEN && ball.seq > state.lastSentSeq) {
@@ -125,7 +172,7 @@ export class WsHub {
   }
 
   public publish(event: HubEvent): void {
-    if (this.pub) {
+    if (this.pub && this.redisReady) {
       this.pub.publish(`krikbuzz:match:${event.matchId}`, JSON.stringify(event)).catch((err) => {
         console.error('Redis publish error, delivering locally:', err);
         this.deliverLocally(event);

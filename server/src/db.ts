@@ -57,6 +57,7 @@ function initSchema(db: DatabaseSync): void {
       target_runs INTEGER,
       cycle INTEGER NOT NULL DEFAULT 1,
       last_seq INTEGER NOT NULL DEFAULT 0,
+      last_reset_seq INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL
     );
 
@@ -64,6 +65,7 @@ function initSchema(db: DatabaseSync): void {
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       match_id TEXT NOT NULL,
       seq INTEGER NOT NULL,
+      cycle INTEGER NOT NULL DEFAULT 1,
       innings INTEGER NOT NULL,
       over_num INTEGER NOT NULL,
       ball_in_over INTEGER NOT NULL,
@@ -86,21 +88,23 @@ function initSchema(db: DatabaseSync): void {
     );
 
     CREATE INDEX IF NOT EXISTS idx_balls_match_seq ON balls(match_id, seq);
-    CREATE INDEX IF NOT EXISTS idx_balls_match_innings_over ON balls(match_id, innings, over_num);
+    CREATE INDEX IF NOT EXISTS idx_balls_match_cycle ON balls(match_id, cycle, seq);
+    CREATE INDEX IF NOT EXISTS idx_balls_match_innings_over ON balls(match_id, cycle, innings, over_num);
 
     CREATE TABLE IF NOT EXISTS predictions (
       id TEXT PRIMARY KEY,
       match_id TEXT NOT NULL,
       user_id TEXT NOT NULL,
+      cycle INTEGER NOT NULL DEFAULT 1,
       innings INTEGER NOT NULL,
       over_num INTEGER NOT NULL,
       bucket TEXT NOT NULL CHECK(bucket IN ('0-5', '6-10', '11+')),
       points_awarded INTEGER,
       created_at TEXT NOT NULL,
-      UNIQUE(match_id, user_id, innings, over_num)
+      UNIQUE(match_id, user_id, cycle, innings, over_num)
     );
 
-    CREATE INDEX IF NOT EXISTS idx_predictions_match_over ON predictions(match_id, innings, over_num);
+    CREATE INDEX IF NOT EXISTS idx_predictions_match_over ON predictions(match_id, cycle, innings, over_num);
 
     CREATE TABLE IF NOT EXISTS chat_messages (
       id TEXT PRIMARY KEY,
@@ -127,6 +131,17 @@ function initSchema(db: DatabaseSync): void {
       created_at TEXT NOT NULL
     );
   `);
+
+  // Safe migrations for existing persisted DBs
+  const ensureColumn = (table: string, col: string, def: string) => {
+    const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === col)) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${def};`);
+    }
+  };
+  ensureColumn('matches', 'last_reset_seq', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('balls', 'cycle', 'INTEGER NOT NULL DEFAULT 1');
+  ensureColumn('predictions', 'cycle', 'INTEGER NOT NULL DEFAULT 1');
 }
 
 function seedDefaults(db: DatabaseSync): void {
@@ -136,12 +151,16 @@ function seedDefaults(db: DatabaseSync): void {
   const demoMatch = db.prepare('SELECT id FROM matches WHERE id = ?').get('demo');
   if (!demoMatch) {
     db.prepare(`
-      INSERT INTO matches (id, title, team_a, team_b, status, current_innings, max_overs, cycle, created_at)
-      VALUES (?, ?, ?, ?, 'live', 1, 5, 1, ?)
+      INSERT INTO matches (id, title, team_a, team_b, status, current_innings, max_overs, cycle, last_seq, last_reset_seq, created_at)
+      VALUES (?, ?, ?, ?, 'live', 1, 5, 1, 0, 0, ?)
     `).run('demo', 'IND vs AUS · T5 Live Clash', 'IND', 'AUS', now);
   }
 
-  // Seed demo admin & fan accounts
+  // Only seed default demo credentials when explicitly enabled (disabled in production by default)
+  if (!config.seedDemoUsers) {
+    return;
+  }
+
   const adminEmail = 'admin@krikbuzz.live';
   const existingAdmin = db.prepare('SELECT id FROM users WHERE email = ?').get(adminEmail);
   if (!existingAdmin) {
