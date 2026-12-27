@@ -4,9 +4,10 @@ import { MatchCharts } from './MatchCharts.tsx';
 interface ScorecardPanelProps {
   scorecard: InningsScore;
   firstInnings?: InningsScore;
+  onSelectBatter?: (name: string) => void;
 }
 
-export function ScorecardPanel({ scorecard, firstInnings }: ScorecardPanelProps) {
+export function ScorecardPanel({ scorecard, firstInnings, onSelectBatter }: ScorecardPanelProps) {
   const renderInnings = (inn: InningsScore, label: string) => (
     <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4">
       <div className="mb-3 flex items-center justify-between">
@@ -37,12 +38,16 @@ export function ScorecardPanel({ scorecard, firstInnings }: ScorecardPanelProps)
               {inn.batsmen.map((b) => (
                 <tr key={b.name} className="text-slate-200">
                   <td className="py-1.5 pr-2">
-                    <div className="font-medium">
+                    <button
+                      type="button"
+                      onClick={() => onSelectBatter?.(b.name)}
+                      className="text-left font-medium text-white underline-offset-2 hover:text-emerald-400 hover:underline"
+                    >
                       {b.name}
                       {!b.out && b.name === inn.striker && (
                         <span className="ml-1 text-emerald-400">*</span>
                       )}
-                    </div>
+                    </button>
                     <div className="text-[11px] text-slate-400">
                       {b.out ? b.dismissal : 'not out'}
                     </div>

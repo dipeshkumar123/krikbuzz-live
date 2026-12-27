@@ -11,7 +11,7 @@ import {
   signupUser,
   type AuthRequest,
 } from './auth.js';
-import { getBallsSince, getMatchInfo, invalidateMatchCache } from './matchEngine.js';
+import { getBallsForCycle, getBallsSince, getMatchInfo, invalidateMatchCache } from './matchEngine.js';
 import { answerMatchQuestion, moderateChatText } from './aiService.js';
 import {
   fetchOtherSportsMatches,
@@ -159,7 +159,225 @@ export function createApp(db: DatabaseSync, hub?: WsHub, simulator?: MatchSimula
     res.json({ status: 'unsubscribed' });
   });
 
-  // Real-time external sports feeds
+  // Fixtures, Results & Points Tables
+  app.get(
+    '/api/fixtures',
+    asyncHandler(async (_req, res) => {
+      const live = await fetchRealLiveMatches().catch(() => ({ matches: [] }));
+      const upcoming = live.matches
+        .filter((m) => !m.isLiveNow)
+        .slice(0, 8)
+        .map((m, i) => ({
+          id: m.id,
+          title: m.title,
+          category: m.category,
+          status: 'Upcoming / Scheduled',
+          startTime: new Date(Date.now() + (i + 1) * 3600_000).toISOString(),
+          link: m.link,
+        }));
+      const completed = live.matches
+        .filter((m) => m.title.includes('/10') || m.title.toLowerCase().includes('won'))
+        .slice(0, 6)
+        .map((m) => ({
+          id: m.id,
+          title: m.title,
+          category: m.category,
+          status: 'Completed / Result',
+          link: m.link,
+        }));
+      res.json({ upcoming, completed });
+    })
+  );
+
+  app.get('/api/standings', (_req, res) => {
+    res.json({
+      tournament: 'Krikbuzz T5 & International Standings',
+      table: [
+        { pos: 1, team: 'IND', played: 4, won: 3, lost: 1, nrr: '+1.420', pts: 6 },
+        { pos: 2, team: 'AUS', played: 4, won: 3, lost: 1, nrr: '+0.980', pts: 6 },
+        { pos: 3, team: 'ENG', played: 4, won: 2, lost: 2, nrr: '+0.210', pts: 4 },
+        { pos: 4, team: 'SA', played: 4, won: 2, lost: 2, nrr: '-0.150', pts: 4 },
+        { pos: 5, team: 'NZ', played: 4, won: 0, lost: 4, nrr: '-2.110', pts: 0 },
+      ],
+    });
+  });
+
+  // Match Reminders
+  app.get('/api/reminders', (req, res) => {
+    const endpoint = req.query.endpoint ? String(req.query.endpoint) : null;
+    const rows = endpoint
+      ? (db.prepare('SELECT * FROM match_reminders WHERE endpoint = ? ORDER BY created_at DESC LIMIT 20').all(endpoint) as Record<string, unknown>[])
+      : (db.prepare('SELECT * FROM match_reminders ORDER BY created_at DESC LIMIT 20').all() as Record<string, unknown>[]);
+    res.json({
+      reminders: rows.map((r) => ({
+        id: r.id,
+        matchId: r.match_id,
+        matchTitle: r.match_title,
+        remindAt: r.remind_at,
+        createdAt: r.created_at,
+      })),
+    });
+  });
+
+  app.post('/api/reminders', (req, res) => {
+    const matchId = String(req.body?.matchId || '').trim();
+    const matchTitle = String(req.body?.matchTitle || '').trim();
+    if (!matchId || !matchTitle) {
+      res.status(400).json({ error: 'matchId and matchTitle are required' });
+      return;
+    }
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    db.prepare(
+      'INSERT INTO match_reminders (id, match_id, match_title, remind_at, endpoint, user_id, sent, created_at) VALUES (?, ?, ?, ?, ?, NULL, 0, ?)'
+    ).run(id, matchId, matchTitle, req.body?.remindAt ? String(req.body.remindAt) : now, req.body?.endpoint ? String(req.body.endpoint) : null, now);
+    res.status(201).json({ reminder: { id, matchId, matchTitle, createdAt: now } });
+  });
+
+  // Player Profile & Head-to-Head
+  app.get('/api/matches/:id/players/:name', (req, res) => {
+    const matchId = String(req.params.id);
+    const playerName = decodeURIComponent(String(req.params.name)).trim();
+    const vsBowler = req.query.vs ? String(req.query.vs).trim() : null;
+    const match = getMatchInfo(db, matchId);
+    if (!match) {
+      res.status(404).json({ error: 'Match not found' });
+      return;
+    }
+    const cycleBalls = getBallsForCycle(db, matchId, match.cycle);
+    const batBalls = cycleBalls.filter((b) => b.batsman.toLowerCase() === playerName.toLowerCase());
+    const runs = batBalls.reduce((s, b) => s + b.runsOffBat, 0);
+    const ballsFaced = batBalls.filter((b) => b.extraType !== 'wide').length;
+    const fours = batBalls.filter((b) => b.runsOffBat === 4).length;
+    const sixes = batBalls.filter((b) => b.runsOffBat === 6).length;
+    const sr = ballsFaced > 0 ? ((runs * 100) / ballsFaced).toFixed(1) : '0.0';
+
+    let h2h = null;
+    if (vsBowler) {
+      const vsBalls = batBalls.filter((b) => b.bowler.toLowerCase() === vsBowler.toLowerCase());
+      const vsRuns = vsBalls.reduce((s, b) => s + b.runsOffBat, 0);
+      const vsLegal = vsBalls.filter((b) => b.extraType !== 'wide').length;
+      const vsOuts = vsBalls.filter((b) => b.isWicket && b.dismissedPlayer?.toLowerCase() === playerName.toLowerCase()).length;
+      h2h = {
+        bowler: vsBowler,
+        runs: vsRuns,
+        balls: vsLegal,
+        dismissals: vsOuts,
+        strikeRate: vsLegal > 0 ? ((vsRuns * 100) / vsLegal).toFixed(1) : '0.0',
+      };
+    }
+
+    res.json({
+      player: {
+        name: playerName,
+        runs,
+        balls: ballsFaced,
+        fours,
+        sixes,
+        strikeRate: sr,
+        h2h,
+      },
+    });
+  });
+
+  // Key Match Highlights & Video Links
+  app.get('/api/matches/:id/highlights', (req, res) => {
+    const matchId = String(req.params.id);
+    const match = getMatchInfo(db, matchId);
+    if (!match) {
+      res.status(404).json({ error: 'Match not found' });
+      return;
+    }
+    const cycleBalls = getBallsForCycle(db, matchId, match.cycle);
+    const moments = cycleBalls
+      .filter((b) => b.isWicket || b.runsOffBat === 6 || b.runsOffBat === 4)
+      .slice(-10)
+      .reverse()
+      .map((b) => ({
+        seq: b.seq,
+        over: `${b.over - 1}.${b.ballInOver}`,
+        badge: b.isWicket ? 'WICKET' : b.runsOffBat === 6 ? 'SIX' : 'FOUR',
+        title: b.commentary,
+        clipUrl: `https://www.youtube.com/results?search_query=${encodeURIComponent(
+          `${match.teamA} vs ${match.teamB} cricket highlights ${b.batsman}`
+        )}`,
+      }));
+    res.json({ moments });
+  });
+
+  // Watch Party Rooms
+  app.post('/api/rooms', requireAuth, (req: AuthRequest, res) => {
+    const matchId = String(req.body?.matchId || 'demo');
+    const name = String(req.body?.name || 'Watch Party').trim().slice(0, 40);
+    const id = crypto.randomUUID();
+    const code = crypto.randomBytes(3).toString('hex').toUpperCase();
+    const now = new Date().toISOString();
+    db.prepare(
+      'INSERT INTO watch_rooms (id, code, match_id, name, host_id, created_at) VALUES (?, ?, ?, ?, ?, ?)'
+    ).run(id, code, matchId, name, req.user!.id, now);
+    res.status(201).json({ room: { id, code, matchId, name, createdAt: now } });
+  });
+
+  app.get('/api/rooms/:code', (req, res) => {
+    const code = String(req.params.code).trim().toUpperCase();
+    const room = db
+      .prepare('SELECT id, code, match_id, name, created_at FROM watch_rooms WHERE code = ?')
+      .get(code) as Record<string, unknown> | undefined;
+    if (!room) {
+      res.status(404).json({ error: 'Watch room not found' });
+      return;
+    }
+    res.json({
+      room: {
+        id: room.id,
+        code: room.code,
+        matchId: room.match_id,
+        name: room.name,
+        createdAt: room.created_at,
+      },
+    });
+  });
+
+  // Optional Streamed AI TTS (with clean 503 fallback to client speechSynthesis)
+  app.post(
+    '/api/tts',
+    asyncHandler(async (req, res) => {
+      const text = String(req.body?.text || '').trim().slice(0, 220);
+      if (!text || !config.groqApiKey || process.env.ENABLE_AI_TTS !== 'true') {
+        res.status(503).json({ error: 'AI TTS disabled; use on-device voice' });
+        return;
+      }
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 3500);
+      try {
+        const ttsRes = await fetch('https://api.groq.com/openai/v1/audio/speech', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${config.groqApiKey}`,
+          },
+          signal: controller.signal,
+          body: JSON.stringify({
+            model: 'canopylabs/orpheus-v1-english',
+            voice: 'troy',
+            input: text,
+            response_format: 'wav',
+          }),
+        });
+        if (!ttsRes.ok) {
+          res.status(503).json({ error: 'AI TTS unavailable' });
+          return;
+        }
+        const buf = Buffer.from(await ttsRes.arrayBuffer());
+        res.setHeader('Content-Type', 'audio/wav');
+        res.send(buf);
+      } catch {
+        res.status(503).json({ error: 'AI TTS timeout' });
+      } finally {
+        clearTimeout(timer);
+      }
+    })
+  );
   app.get(
     '/api/live-scores',
     asyncHandler(async (req, res) => {
@@ -731,8 +949,10 @@ export function createApp(db: DatabaseSync, hub?: WsHub, simulator?: MatchSimula
     requireAuth,
     asyncHandler(async (req, res) => {
       const matchId = String(req.params.id);
+      // Also allow Watch Party room channels (room-CODE) alongside match IDs
       const match = getMatchInfo(db, matchId);
-      if (!match) {
+      const isRoom = matchId.startsWith('room-');
+      if (!match && !isRoom) {
         res.status(404).json({ error: 'Match not found' });
         return;
       }
@@ -746,8 +966,8 @@ export function createApp(db: DatabaseSync, hub?: WsHub, simulator?: MatchSimula
         return;
       }
 
-      if (match.slowModeSec > 0 && req.user!.role !== 'admin') {
-        const slowRl = await limiter.consume(`slow:${matchId}:${userId}`, 1, match.slowModeSec * 1000);
+      if ((match?.slowModeSec || 0) > 0 && req.user!.role !== 'admin') {
+        const slowRl = await limiter.consume(`slow:${matchId}:${userId}`, 1, (match?.slowModeSec || 0) * 1000);
         if (!slowRl.allowed) {
           res.status(429).json({
             error: `Slow mode active: wait ${slowRl.retryAfterSec}s before sending another message`,
@@ -897,7 +1117,7 @@ export function createApp(db: DatabaseSync, hub?: WsHub, simulator?: MatchSimula
   app.post('/api/matches/:id/polls', requireAuth, requireAdmin, (req: AuthRequest, res) => {
     const matchId = String(req.params.id);
     const match = getMatchInfo(db, matchId);
-    if (!match) {
+    if (!match && !matchId.startsWith('room-')) {
       res.status(404).json({ error: 'Match not found' });
       return;
     }
@@ -914,7 +1134,7 @@ export function createApp(db: DatabaseSync, hub?: WsHub, simulator?: MatchSimula
     db.prepare(`
       INSERT INTO polls (id, match_id, cycle, over_num, question, options_json, created_by, is_open, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
-    `).run(id, matchId, match.cycle, req.body?.overNum ? Number(req.body.overNum) : null, question, JSON.stringify(options), req.user!.id, now);
+    `).run(id, matchId, match?.cycle || 1, req.body?.overNum ? Number(req.body.overNum) : null, question, JSON.stringify(options), req.user!.id, now);
 
     const polls = loadPolls(matchId);
     hub?.publish({ type: 'poll_update', matchId, data: { polls } });

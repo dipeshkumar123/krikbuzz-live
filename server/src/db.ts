@@ -235,6 +235,26 @@ function initSchema(db: DatabaseSync): void {
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS watch_rooms (
+      id TEXT PRIMARY KEY,
+      code TEXT UNIQUE NOT NULL,
+      match_id TEXT NOT NULL,
+      name TEXT NOT NULL,
+      host_id TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS match_reminders (
+      id TEXT PRIMARY KEY,
+      match_id TEXT NOT NULL,
+      match_title TEXT NOT NULL,
+      remind_at TEXT,
+      endpoint TEXT,
+      user_id TEXT,
+      sent INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
   `);
 
   const ensureColumn = (table: string, col: string, def: string) => {

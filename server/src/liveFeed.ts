@@ -30,6 +30,10 @@ export interface RealMatchDetail {
     fours: number;
     sixes: number;
     strikeRate: string;
+    careerAvg?: string;
+    careerSr?: string;
+    pvpRuns?: number;
+    pvpBalls?: number;
   }>;
   currentBowlers: Array<{
     name: string;
@@ -272,14 +276,22 @@ export async function fetchRealMatchDetail(matchId: string): Promise<RealMatchDe
     const rawBat = Array.isArray(live.batting)
       ? (live.batting as Array<Record<string, unknown>>)
       : [];
-    const currentBatters = rawBat.map((b) => ({
-      name: playerNames.get(String(b.player_id || '')) || `Player ${b.player_id}`,
-      runs: Number(b.runs || 0),
-      balls: Number(b.balls_faced || 0),
-      fours: Number(b.fours || 0),
-      sixes: Number(b.sixes || 0),
-      strikeRate: String(b.strike_rate || '0.0'),
-    }));
+    const currentBatters = rawBat.map((b) => {
+      const avg = (b.batting_averages || {}) as Record<string, unknown>;
+      const pvp = (b.batting_pvp || {}) as Record<string, unknown>;
+      return {
+        name: playerNames.get(String(b.player_id || '')) || `Player ${b.player_id}`,
+        runs: Number(b.runs || 0),
+        balls: Number(b.balls_faced || 0),
+        fours: Number(b.fours || 0),
+        sixes: Number(b.sixes || 0),
+        strikeRate: String(b.strike_rate || '0.0'),
+        careerAvg: avg.batting_average ? String(avg.batting_average) : undefined,
+        careerSr: avg.batting_strike_rate ? String(avg.batting_strike_rate) : undefined,
+        pvpRuns: pvp.runs !== undefined ? Number(pvp.runs) : undefined,
+        pvpBalls: pvp.balls !== undefined ? Number(pvp.balls) : undefined,
+      };
+    });
 
     const rawBowl = Array.isArray(live.bowling)
       ? (live.bowling as Array<Record<string, unknown>>)

@@ -377,5 +377,33 @@ describe('Krikbuzz Live Contract & Realtime Suite', () => {
       .send({ optionIndex: 0 });
     assert.equal(voteRes.status, 200);
     assert.equal(voteRes.body.polls[0].counts[0], 1);
+
+    const fixRes = await request(baseUrl).get('/api/fixtures');
+    assert.equal(fixRes.status, 200);
+    assert.ok(Array.isArray(fixRes.body.upcoming));
+
+    const stRes = await request(baseUrl).get('/api/standings');
+    assert.equal(stRes.status, 200);
+    assert.ok(Array.isArray(stRes.body.table) && stRes.body.table.length > 0);
+
+    const remRes = await request(baseUrl)
+      .post('/api/reminders')
+      .send({ matchId: 'live-1529238', matchTitle: 'India vs Sri Lanka' });
+    assert.equal(remRes.status, 201);
+
+    const playerRes = await request(baseUrl).get('/api/matches/demo/players/Rohit%20Sharma?vs=Arshdeep%20Singh');
+    assert.equal(playerRes.status, 200);
+    assert.equal(playerRes.body.player.name, 'Rohit Sharma');
+
+    const hlRes = await request(baseUrl).get('/api/matches/demo/highlights');
+    assert.equal(hlRes.status, 200);
+    assert.ok(Array.isArray(hlRes.body.moments));
+
+    const roomRes = await request(baseUrl)
+      .post('/api/rooms')
+      .set('Authorization', `Bearer ${fanToken}`)
+      .send({ matchId: 'demo', name: 'Test Party' });
+    assert.equal(roomRes.status, 201);
+    assert.ok(roomRes.body.room.code);
   });
 });

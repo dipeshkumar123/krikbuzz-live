@@ -18,11 +18,14 @@ import { AdminPanel } from './components/AdminPanel.tsx';
 import { AskAiPanel, type AskHistoryItem } from './components/AskAiPanel.tsx';
 import { AuthModal } from './components/AuthModal.tsx';
 import { ChatPanel } from './components/ChatPanel.tsx';
+import { FixturesPanel } from './components/FixturesPanel.tsx';
+import { PlayerProfileModal } from './components/PlayerProfileModal.tsx';
 import { PredictionsPanel } from './components/PredictionsPanel.tsx';
 import { PushAlertsModal } from './components/PushAlertsModal.tsx';
 import { RealLivePanel, type CategoryFilter } from './components/RealLivePanel.tsx';
 import { ScorecardPanel } from './components/ScorecardPanel.tsx';
 import { useMatchSocket } from './hooks/useMatchSocket.ts';
+import { I18N, LANGUAGES, type LangCode } from './utils/i18n.ts';
 import { speakCommentary, stopSpeaking } from './utils/voice.ts';
 import type {
   BallEvent,
@@ -42,7 +45,7 @@ import type {
   User,
 } from './types.ts';
 
-type TabId = 'feed' | 'scorecard' | 'predict' | 'ranks' | 'chat' | 'ask' | 'admin';
+type TabId = 'feed' | 'scorecard' | 'fixtures' | 'predict' | 'ranks' | 'chat' | 'ask' | 'admin';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<TabId>('feed');
@@ -119,6 +122,34 @@ export default function App() {
   const [pushEnabled, setPushEnabled] = useState(false);
   const [showPushModal, setShowPushModal] = useState(false);
   const [shareCopied, setShareCopied] = useState(false);
+  const [lang, setLang] = useState<LangCode>(() => (localStorage.getItem('krikbuzz_lang') as LangCode) || 'en');
+  const langRef = useRef<LangCode>(lang);
+  langRef.current = lang;
+
+  // Player profile modal & Highlights & Watch Party room
+  const [selectedPlayer, setSelectedPlayer] = useState<{
+    name: string;
+    realStats?: RealLiveMatch extends never ? never : {
+      runs: number;
+      balls: number;
+      fours: number;
+      sixes: number;
+      strikeRate: string;
+      careerAvg?: string;
+      careerSr?: string;
+      pvpRuns?: number;
+      pvpBalls?: number;
+    };
+  } | null>(null);
+  const [highlights, setHighlights] = useState<
+    Array<{ seq: number; over: string; badge: string; title: string; clipUrl: string }>
+  >([]);
+  const [roomCode, setRoomCode] = useState<string | null>(() => {
+    const params = new URLSearchParams(window.location.search);
+    const r = params.get('room');
+    return r ? r.toUpperCase() : null;
+  });
+  const activeChatChannel = roomCode ? `room-${roomCode}` : 'demo';
 
   // Real-time external matches
   const [realLiveMatches, setRealLiveMatches] = useState<RealLiveMatch[]>([]);
@@ -134,14 +165,16 @@ export default function App() {
   const followedTeamsRef = useRef(followedTeams);
   followedTeamsRef.current = followedTeams;
 
+  const t = I18N[lang];
   const tabs: { id: TabId; label: string }[] = [
-    { id: 'feed', label: 'Live' },
-    { id: 'scorecard', label: 'Scorecard' },
-    { id: 'predict', label: 'Predict' },
-    { id: 'ranks', label: 'Ranks' },
-    { id: 'chat', label: 'Chat' },
-    { id: 'ask', label: 'Ask AI' },
-    ...(user?.role === 'admin' ? [{ id: 'admin' as TabId, label: 'Admin' }] : []),
+    { id: 'feed', label: t.live },
+    { id: 'scorecard', label: t.scorecard },
+    { id: 'fixtures', label: t.fixtures },
+    { id: 'predict', label: t.predict },
+    { id: 'ranks', label: t.ranks },
+    { id: 'chat', label: t.chat },
+    { id: 'ask', label: t.ask },
+    ...(user?.role === 'admin' ? [{ id: 'admin' as TabId, label: t.admin }] : []),
   ];
 
   const refreshMatch = useCallback(async () => {
@@ -206,16 +239,20 @@ export default function App() {
 
   const refreshChatAndPolls = useCallback(async () => {
     try {
-      const [cData, pData] = await Promise.all([
-        apiFetch<{ messages: ChatMessage[] }>('/api/matches/demo/chat'),
-        apiFetch<{ polls: PollItem[] }>('/api/matches/demo/polls'),
+      const [cData, pData, hData] = await Promise.all([
+        apiFetch<{ messages: ChatMessage[] }>(`/api/matches/${activeChatChannel}/chat`),
+        apiFetch<{ polls: PollItem[] }>(`/api/matches/${activeChatChannel}/polls`),
+        apiFetch<{ moments: Array<{ seq: number; over: string; badge: string; title: string; clipUrl: string }> }>(
+          '/api/matches/demo/highlights'
+        ),
       ]);
       setChatMessages(cData.messages);
       setPolls(pData.polls);
+      setHighlights(hData.moments || []);
     } catch {
       // ignore
     }
-  }, []);
+  }, [activeChatChannel]);
 
   const refreshRealLive = useCallback(async (force = false) => {
     try {
@@ -332,7 +369,7 @@ export default function App() {
         return next;
       });
       if (voiceOnRef.current) {
-        speakCommentary(ball.commentary);
+        speakCommentary(ball.commentary, langRef.current);
       }
       void refreshMatch();
       void refreshPredictions();
@@ -417,7 +454,7 @@ export default function App() {
     } else {
       setVoiceOn(true);
       const latest = balls[balls.length - 1];
-      if (latest) speakCommentary(latest.commentary);
+      if (latest) speakCommentary(latest.commentary, lang);
     }
   }
 
@@ -491,7 +528,7 @@ export default function App() {
     setSendingChat(true);
     setChatError(null);
     try {
-      await apiFetch('/api/matches/demo/chat', { method: 'POST', body: JSON.stringify({ text: trimmed }) }, token);
+      await apiFetch(`/api/matches/${activeChatChannel}/chat`, { method: 'POST', body: JSON.stringify({ text: trimmed }) }, token);
       setChatText('');
     } catch (err) {
       setChatError(err instanceof Error ? err.message : 'Failed to send message');
@@ -657,6 +694,23 @@ export default function App() {
               >
                 {pushEnabled ? <Bell className="h-4 w-4" /> : <BellOff className="h-4 w-4" />}
               </button>
+
+              <select
+                aria-label="Language"
+                value={lang}
+                onChange={(e) => {
+                  const next = e.target.value as LangCode;
+                  setLang(next);
+                  localStorage.setItem('krikbuzz_lang', next);
+                }}
+                className="rounded-lg border border-slate-700 bg-slate-900 px-1.5 py-1 text-[11px] font-semibold text-slate-200"
+              >
+                {LANGUAGES.map((l) => (
+                  <option key={l.code} value={l.code}>
+                    {l.label}
+                  </option>
+                ))}
+              </select>
 
               <button
                 type="button"
@@ -999,6 +1053,30 @@ export default function App() {
                       </div>
                     )}
 
+                    {highlights.length > 0 && (
+                      <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-3.5 text-xs">
+                        <div className="mb-2 text-[10px] font-bold uppercase tracking-wider text-amber-400">
+                          {t.highlights}
+                        </div>
+                        <div className="flex gap-2 overflow-x-auto pb-1">
+                          {highlights.slice(0, 5).map((h) => (
+                            <a
+                              key={h.seq}
+                              href={h.clipUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="min-w-[180px] shrink-0 rounded-xl border border-slate-800 bg-slate-950/80 p-2.5 hover:border-amber-500/50"
+                            >
+                              <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[9px] font-bold text-amber-300">
+                                {h.badge} · {h.over}
+                              </span>
+                              <p className="mt-1 line-clamp-2 text-[11px] text-slate-300">{h.title}</p>
+                            </a>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
                     {summaries.length > 0 && (
                       <div className="rounded-2xl border border-emerald-500/30 bg-emerald-950/20 p-4">
                         <div className="mb-2 flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-emerald-400">
@@ -1128,7 +1206,15 @@ export default function App() {
                               <tbody className="divide-y divide-slate-800/60">
                                 {selectedRealDetail.currentBatters.map((b) => (
                                   <tr key={b.name} className="text-slate-200">
-                                    <td className="py-1.5 pr-2 font-medium">{b.name}</td>
+                                    <td className="py-1.5 pr-2 font-medium">
+                                      <button
+                                        type="button"
+                                        onClick={() => setSelectedPlayer({ name: b.name, realStats: b })}
+                                        className="text-left text-white underline-offset-2 hover:text-emerald-400 hover:underline"
+                                      >
+                                        {b.name}
+                                      </button>
+                                    </td>
                                     <td className="py-1.5 px-2 text-right font-semibold">{b.runs}</td>
                                     <td className="py-1.5 px-2 text-right text-slate-400">{b.balls}</td>
                                     <td className="py-1.5 px-2 text-right text-slate-400">{b.fours}</td>
@@ -1177,8 +1263,20 @@ export default function App() {
                     )}
                   </div>
                 ) : (
-                  sc && <ScorecardPanel scorecard={sc} firstInnings={match?.firstInnings} />
+                  sc && (
+                    <ScorecardPanel
+                      scorecard={sc}
+                      firstInnings={match?.firstInnings}
+                      onSelectBatter={(name) => setSelectedPlayer({ name })}
+                    />
+                  )
                 )}
+              </section>
+            )}
+
+            {activeTab === 'fixtures' && (
+              <section id="panel-fixtures" role="tabpanel" aria-labelledby="tab-fixtures">
+                <FixturesPanel />
               </section>
             )}
 
@@ -1289,7 +1387,51 @@ export default function App() {
             )}
 
             {activeTab === 'chat' && (
-              <section id="panel-chat" role="tabpanel" aria-labelledby="tab-chat">
+              <section id="panel-chat" role="tabpanel" aria-labelledby="tab-chat" className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-800 bg-slate-900/70 px-4 py-2.5 text-xs">
+                  <div>
+                    <span className="font-bold text-white">{t.watchParty}: </span>
+                    <span className="text-emerald-400">
+                      {roomCode ? `Room #${roomCode}` : 'Global Match Room'}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {roomCode ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRoomCode(null);
+                          window.history.replaceState({}, '', '/');
+                        }}
+                        className="rounded-lg border border-slate-700 px-2.5 py-1 text-[11px] text-slate-300 hover:border-amber-400"
+                      >
+                        Leave Room
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!token) {
+                            setShowAuth(true);
+                            return;
+                          }
+                          void apiFetch<{ room: { code: string } }>(
+                            '/api/rooms',
+                            { method: 'POST', body: JSON.stringify({ matchId: 'demo', name: 'Friends Party' }) },
+                            token
+                          ).then((r) => {
+                            setRoomCode(r.room.code);
+                            window.history.replaceState({}, '', `/?room=${r.room.code}`);
+                            void navigator.clipboard?.writeText(`${window.location.origin}/?room=${r.room.code}`);
+                          });
+                        }}
+                        className="rounded-lg bg-emerald-500 px-2.5 py-1 text-[11px] font-bold text-slate-950 hover:bg-emerald-400"
+                      >
+                        Create Watch Party
+                      </button>
+                    )}
+                  </div>
+                </div>
                 <ChatPanel
                   messages={chatMessages}
                   polls={polls}
@@ -1304,25 +1446,25 @@ export default function App() {
                       setShowAuth(true);
                       return;
                     }
-                    void apiFetch(`/api/matches/demo/chat/${msgId}/react`, {
+                    void apiFetch(`/api/matches/${activeChatChannel}/chat/${msgId}/react`, {
                       method: 'POST',
                       body: JSON.stringify({ emoji }),
                     }, token).catch(() => {});
                   }}
                   onReport={(msgId) => {
                     if (!token) return;
-                    void apiFetch(`/api/matches/demo/chat/${msgId}/report`, {
+                    void apiFetch(`/api/matches/${activeChatChannel}/chat/${msgId}/report`, {
                       method: 'POST',
                       body: JSON.stringify({ reason: 'User report' }),
                     }, token).catch(() => {});
                   }}
                   onPin={(msgId) => {
                     if (!token) return;
-                    void apiFetch(`/api/matches/demo/chat/${msgId}/pin`, { method: 'POST' }, token).catch(() => {});
+                    void apiFetch(`/api/matches/${activeChatChannel}/chat/${msgId}/pin`, { method: 'POST' }, token).catch(() => {});
                   }}
                   onDelete={(msgId) => {
                     if (!token) return;
-                    void apiFetch(`/api/matches/demo/chat/${msgId}`, { method: 'DELETE' }, token).catch(() => {});
+                    void apiFetch(`/api/matches/${activeChatChannel}/chat/${msgId}`, { method: 'DELETE' }, token).catch(() => {});
                   }}
                   onMuteUser={(userId) => {
                     if (!token) return;
@@ -1336,7 +1478,7 @@ export default function App() {
                       setShowAuth(true);
                       return;
                     }
-                    void apiFetch(`/api/matches/demo/polls/${pollId}/vote`, {
+                    void apiFetch(`/api/matches/${activeChatChannel}/polls/${pollId}/vote`, {
                       method: 'POST',
                       body: JSON.stringify({ optionIndex }),
                     }, token).catch(() => {});
@@ -1381,6 +1523,15 @@ export default function App() {
           onClose={() => setShowPushModal(false)}
           onSubscribed={() => setPushEnabled(true)}
           followedTeams={followedTeams}
+        />
+      )}
+      {selectedPlayer && (
+        <PlayerProfileModal
+          matchId="demo"
+          playerName={selectedPlayer.name}
+          vsBowler={sc?.currentBowler}
+          realStats={selectedPlayer.realStats}
+          onClose={() => setSelectedPlayer(null)}
         />
       )}
     </div>
