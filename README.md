@@ -2,6 +2,11 @@
 
 A real-time, mobile-first cricket match centre with AI commentary, grounded Q&A ("Ask the Match"), over-by-over predictions, live leaderboard, moderated fan chat, and live multi-sport scoreboards.
 
+## Live Deployment
+
+- **Current Live URL (Render):** https://krikbuzz-live-jm47.onrender.com
+- **Deployment Note:** Originally deployed on Fly.io (`https://krikbuzz-live-dipesh.fly.dev/`), which was suspended after the Fly.io trial ended. Re-deployed to Render's free Docker tier using [render.yaml](render.yaml) (note: Render free tier sleeps after 15 minutes of inactivity and wakes on the first request; without a paid disk, SQLite state resets on container restarts/redeploys).
+
 ## Features Status
 
 | ID | Feature | Status | Notes |
